@@ -548,6 +548,91 @@ def test_single_photo_rescan_forces_one_observation_and_preserves_manual_work(se
     assert vision.calls == 1
 
 
+def test_caption_neighbours_follow_review_order_across_events(settings):
+    api = client(settings)
+    scan(api, settings)
+    first, later, undated = timeline(api)
+    first_photo, second_photo = event(api, first["id"])["photos"]
+    later_photo = event(api, later["id"])["photos"][0]
+    undated_photo = event(api, undated["id"])["photos"][0]
+
+    def neighbours(photo):
+        return api.get(f"/api/v1/photos/{photo['id']}/caption-neighbours").json()
+
+    assert neighbours(first_photo) == {
+        "previous": None, "next": {"photo_id": second_photo["id"], "event_id": first["id"]},
+    }
+    assert neighbours(second_photo)["next"] == {"photo_id": later_photo["id"], "event_id": later["id"]}
+    assert neighbours(later_photo)["previous"] == {"photo_id": second_photo["id"], "event_id": first["id"]}
+    assert neighbours(undated_photo) == {
+        "previous": {"photo_id": later_photo["id"], "event_id": later["id"]}, "next": None,
+    }
+
+
+def test_combined_caption_approval_and_automatic_pdf_eligibility(settings):
+    api = client(settings)
+    scan(api, settings)
+    first = timeline(api)[0]["id"]
+    before = event(api, first)
+    photo_id = before["photos"][0]["id"]
+    approval = f"/api/v1/photos/{photo_id}/pair-approval"
+    preview = "/api/v1/exports/pdf/reviewed"
+    body = {
+        "revision": before["revision"], "approved": True,
+        "edited_caption": {"text": "Caption confirmed in one step.", "use_as_example": True},
+    }
+    result = api.patch(approval, headers=WRITE, json=body)
+    assert result.status_code == 200 and result.json()["approved_caption"] == "Caption confirmed in one step."
+    token = result.json()["approval_token"]
+    assert api.patch(approval, headers=WRITE, json=body | {
+        "edited_caption": {"text": "Stale edit."},
+    }).status_code == 409
+    saved = event(api, first)["photos"][0]
+    assert saved["caption"] == saved["approved_caption"] == "Caption confirmed in one step."
+    assert saved["use_as_example"] is True
+    assert api.get(preview).json()["photos"] == []
+
+    assert answer(api, event(api, first), "place", "skip").status_code == 200
+    assert api.get(preview).json()["total"] == 0
+    assert answer(api, event(api, first), "activity", "skip").status_code == 200
+    resumed = client(settings)
+    ready = resumed.get(preview)
+    assert ready.headers["cache-control"] == "no-store"
+    assert ready.json()["photos"] == [{
+        "photo_id": photo_id, "approval_token": token, "caption": "Caption confirmed in one step.",
+        "capture_date": "2025-02-14",
+    }]
+    selection = {"photos": [{"photo_id": photo_id, "approval_token": token}], "reviewed_only": True}
+    assert resumed.post("/api/v1/exports/pdf", headers=WRITE, json=selection).status_code == 200
+    assert answer(api, event(api, first), "activity", "reopen").status_code == 200
+    assert resumed.get(preview).json()["total"] == 0
+    assert resumed.post("/api/v1/exports/pdf", headers=WRITE, json=selection).status_code == 409
+
+
+def test_reviewed_pdf_preview_lists_every_approved_part(settings):
+    api = client(settings)
+    scan(api, settings)
+    first = timeline(api)[0]["id"]
+    db = Database(settings.data_root)
+    with db.connect(write=True) as conn:
+        prototype = conn.execute("SELECT thumbnail FROM photos LIMIT 1").fetchone()[0]
+        conn.execute("UPDATE questions SET status='skipped' WHERE event_id=?", (first,))
+        for index in range(51):
+            photo_id = new_id()
+            conn.execute("""
+                INSERT INTO photos(id,sha256,size,event_id,local_time,thumbnail,metadata_version)
+                VALUES (?,?,0,?,?,?,1)
+            """, (photo_id, new_id(), first, f"2025-02-14T01:{index:02}:00", prototype))
+            conn.execute("""
+                INSERT INTO pair_approvals(photo_id,caption,approved_by,approval_token)
+                VALUES (?,?,?,?)
+            """, (photo_id, f"Reviewed caption {index}.", "synthetic-reviewer", new_id()))
+    first_page = api.get("/api/v1/exports/pdf/reviewed").json()
+    last_page = api.get("/api/v1/exports/pdf/reviewed?offset=50").json()
+    assert first_page["total"] == last_page["total"] == 51 and len(first_page["photos"]) == 50
+    assert last_page["photos"][0]["caption"] == "Reviewed caption 50."
+
+
 def test_local_vision_validates_and_retries():
     requests = []
     def respond(request):

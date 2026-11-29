@@ -39,10 +39,11 @@ export class Api {
       'application/zip', 'image-caption-pairs.zip')
   }
 
-  async downloadPdf(photos: PdfPhoto[]): Promise<void> {
+  async downloadPdf(photos: PdfPhoto[], part?: number): Promise<void> {
     await this.download('/exports/pdf', {
       photos: photos.map(({ photo_id, approval_token }) => ({ photo_id, approval_token })),
-    }, 'application/pdf', 'photographic-evidence.pdf')
+      reviewed_only: true,
+    }, 'application/pdf', part ? 'photographic-evidence-part-' + part + '.pdf' : 'photographic-evidence.pdf')
   }
 
   private async download(path: string, body: unknown, contentType: string, filename: string): Promise<void> {

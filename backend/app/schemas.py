@@ -59,10 +59,13 @@ class Tags(Input):
     slots: dict[Literal["1", "2"], Literal["confirmed", "unknown", "unconfirmed"]]
 
 
-class CaptionEdit(Input):
-    revision: int = Field(ge=0)
+class CaptionContent(Input):
     text: CaptionText | None
     use_as_example: bool = False
+
+
+class CaptionEdit(CaptionContent):
+    revision: int = Field(ge=0)
 
 
 class CaptionWording(Input):
@@ -72,6 +75,7 @@ class CaptionWording(Input):
 class PairApproval(Input):
     revision: int = Field(ge=0)
     approved: bool
+    edited_caption: CaptionContent | None = None
 
 
 class PairExport(Input):
@@ -87,6 +91,7 @@ class ApprovedPhoto(Input):
 
 class PdfExport(Input):
     photos: list[ApprovedPhoto] = Field(min_length=1, max_length=50)
+    reviewed_only: bool = False
 
 
 class CaptionChoice(Input):

@@ -8,7 +8,7 @@
 | 1 | Read-only JPEG/PNG import with optional HEIC decoder, metadata and private thumbnails, incremental job recovery, single-photo re-scan and local or mock vision |
 | 2 | Event timeline, live scan previews, manual capture dates for undated photos, suggested groups and manual moves, event-level place and activity review, persistent answers and editable caption drafts |
 | 3 | Configurable reference discovery, display-name confirmation and manual per-photo tags. Optional local matching is pending |
-| 4 | Caption drafts, wording examples, one-event JPEG/text ZIP downloads and chronological PDF downloads across events work. Both exports require explicit approval and selection. CSV export and other photo-specific context overrides are pending |
+| 4 | Caption drafts, wording examples, adjacent-photo caption navigation, one-click approval and chronological PDF downloads work. The PDF preview includes approved photos from events with resolved questions by default and supports exclusions. ZIP still uses explicit per-event selection. CSV export and other photo-specific context overrides are pending |
 | 5 | Same-origin static serving, access guards and GB10 templates prepared. Pages workflow configured for pushes to main and manual runs. The ARM64 Apptainer SIF has passed synthetic build and runtime checks. The first automatic Pages deployment is pending |
 
 The review uses capture timestamps, GPS and matching visible landmark or signage text when deriving place suggestions. Context and relationship wording require explicit confirmation. Unknown values remain valid.
@@ -19,13 +19,13 @@ Verified locally on Linux ARM64 with Python 3.12 and Node 22. Use the commands i
 
 | Command | Result |
 |---|---|
-| backend/ .venv/bin/python -m pytest -q | 21 passed, including PDF ordering across events, ZIP and PDF approval checks, incremental vision reuse and isolated re-scans. One Starlette warning about its test client’s HTTPX compatibility path |
+| backend/ .venv/bin/python -m pytest -q | 24 passed, including atomic caption approval, adjacent photos across events, reviewed-only PDF defaults, and exports with more than 50 eligible photos. One Starlette warning about its test client’s HTTPX compatibility path |
 | backend/ .venv/bin/python -m ruff check . | Passed |
 | frontend/ npm ci | Installed from the lockfile. The npm audit reported zero vulnerabilities |
 | frontend/ npm run lint and npm run typecheck | Passed |
 | frontend/ npm run test -- --run | 3 passed |
 | frontend/ npm run build | Passed. Relative asset URLs and no source maps |
-| frontend/ PLAYWRIGHT_BROWSERS_PATH=/tmp/partner-evidence-browsers npm run test:browser | Passed in synthetic mobile Chromium. Covered Pages-style subpath refresh, review, one-photo re-scan and approved ZIP and cross-event PDF downloads |
+| frontend/ PLAYWRIGHT_BROWSERS_PATH=/tmp/partner-evidence-browsers npm run test:browser | Passed in synthetic mobile Chromium. Covered Pages-style routing, one-click approval, previous and next photos across events, pending caption edits, PDF exclusions and approved downloads |
 | pip-audit --no-deps --disable-pip -r /tmp/partner-evidence-pdf-audit.txt | No known vulnerabilities in the versions exported from the updated Python lockfile |
 | apptainer build --fakeroot IMAGE deploy/apptainer/partner-evidence.def | Passed on Linux ARM64 with Apptainer 1.4.5, including the embedded synthetic import and grouping test |
 | apptainer test --contain --cleanenv --no-eval --no-mount cwd,hostfs,bind-paths IMAGE | Passed on the built SIF |

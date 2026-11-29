@@ -48,6 +48,11 @@ export type Photo = {
 }
 export type PdfPhoto = {
   photo_id: ID; approval_token: ID; caption: string
-  capture_date: string | null; local_time: string | null
+  capture_date: string | null
 }
+export type ReviewedPdfPage = { photos: PdfPhoto[]; offset: number; limit: number; total: number }
+export type CaptionPosition = { photo_id: ID; event_id: ID }
+export type CaptionNeighbours = { previous: CaptionPosition | null; next: CaptionPosition | null }
+export type CaptionFields = { text: string; use_as_example: boolean }
+export type CaptionChanges = { original: CaptionFields; edited: CaptionFields }
 export type ReviewEvent = { id: ID; revision: number; manual: number; photos: Photo[]; questions: Question[]; context: Context[] }

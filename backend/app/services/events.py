@@ -201,3 +201,35 @@ def timeline(conn, offset, limit):
         FROM events e JOIN photos p ON p.event_id=e.id
         GROUP BY e.id ORDER BY date IS NULL, date, e.id LIMIT ? OFFSET ?
     """, (limit, offset))]
+
+
+def caption_neighbours(conn, photo_id):
+    row = conn.execute("""
+        WITH event_dates AS (
+            SELECT event_id,MIN(COALESCE(manual_capture_date,local_time)) AS event_date
+            FROM photos WHERE event_id IS NOT NULL GROUP BY event_id
+        ),
+        ordered AS (
+            SELECT p.id,
+                LAG(p.id) OVER caption_order AS previous_id,
+                LAG(p.event_id) OVER caption_order AS previous_event,
+                LEAD(p.id) OVER caption_order AS next_id,
+                LEAD(p.event_id) OVER caption_order AS next_event
+            FROM photos p JOIN event_dates d ON d.event_id=p.event_id
+            WINDOW caption_order AS (
+                ORDER BY d.event_date NULLS LAST,p.event_id,
+                    COALESCE(p.manual_capture_date,substr(p.local_time,1,10)) NULLS LAST,
+                    p.local_time NULLS LAST,p.id
+            )
+        )
+        SELECT previous_id,previous_event,next_id,next_event FROM ordered WHERE id=?
+    """, (photo_id,)).fetchone()
+    if not row:
+        raise ReviewIssue("photo_not_found", 404)
+    return {
+        direction: (
+            {"photo_id": row[f"{direction}_id"], "event_id": row[f"{direction}_event"]}
+            if row[f"{direction}_id"] else None
+        )
+        for direction in ("previous", "next")
+    }

@@ -20,10 +20,12 @@ FastAPI exposes its OpenAPI document at authenticated GET /api/v1/openapi.json. 
 | PATCH /photos/{id}/tags | revision and a slots map with states confirmed, unknown or unconfirmed |
 | PATCH /photos/{id}/capture-date | revision and capture_date as YYYY-MM-DD or null. Saves a confirmed date for a photo with missing EXIF date and keeps it separate from the original timestamp |
 | PATCH /photos/{id}/caption | revision, text and optional use_as_example. Null text restores the generated draft and removes the saved wording example |
+| GET /photos/{id}/caption-neighbours | Previous and next photo and event IDs in timeline review order. Either neighbour can be null |
 | POST /photos/{id}/caption-wording | revision. Returns an editable suggestion and examples_used. The loopback model chooses from phrasings built with confirmed facts and up to three explicitly selected, saved examples from other photos |
-| PATCH /photos/{id}/pair-approval | revision and approved. Approves the displayed caption for export or revokes approval |
+| PATCH /photos/{id}/pair-approval | revision, approved and optional edited_caption. When approving, an edited caption and its approval are saved in one transaction |
 | POST /exports/pairs | event_id, revision and photo_ids with 1–50 selected photos from that event. Returns a private ZIP of JPEG previews and matching UTF-8 caption text. If any selection needs approval, the request fails and returns no archive |
-| POST /exports/pdf | photos with 1–50 selected photo_id and approval_token pairs, across events. Returns a private A4 PDF with one photo and caption per page in local capture date and time order, with unknown dates last. Changed approvals block the download |
+| GET /exports/pdf/reviewed | Up to 50 approved photos per offset with resolved required event questions, in chronological order |
+| POST /exports/pdf | photos with 1–50 selected photo_id and approval_token pairs, across events. Returns a private A4 PDF with unknown dates last. Changed approvals block the download. reviewed_only also checks that all required event questions remain resolved |
 | GET /photos/{id}/thumbnail | Authenticated, metadata-stripped JPEG preview with no-store |
 
 All paths above have the /api/v1 prefix. Caption drafts use confirmed event context, manual capture dates and confirmed photo tags. Edited wording and example selections stay in SQLite across rescans. Wording requests leave the saved draft untouched until the reviewer saves a change. Whole-event merges retain compatible confirmed context and report conflicts for the reviewer to resolve. A split starts with unanswered context.

@@ -139,20 +139,28 @@ async def check(root):
         event_id = timeline[0]["id"]
         detail = (await client.get("/api/v1/events/" + event_id)).json()
         photo_id = detail["photos"][0]["id"]
-        saved = await client.patch(f"/api/v1/photos/{photo_id}/caption", headers=headers, json={
-            "revision": detail["revision"], "text": "A synthetic evidence caption.",
-        })
         approved = await client.patch(f"/api/v1/photos/{photo_id}/pair-approval", headers=headers, json={
-            "revision": saved.json()["revision"], "approved": True,
+            "revision": detail["revision"], "approved": True,
+            "edited_caption": {"text": "A synthetic evidence caption."},
         })
+        assert approved.status_code == 200 and approved.json()["approval_token"], approved.text
+        neighbours = await client.get(f"/api/v1/photos/{photo_id}/caption-neighbours")
+        assert neighbours.json()["previous"] is None and neighbours.json()["next"]["photo_id"]
         download = await client.post("/api/v1/exports/pairs", headers=headers, json={
             "event_id": event_id, "revision": approved.json()["revision"], "photo_ids": [photo_id],
         })
         assert download.status_code == 200 and download.content.startswith(b"PK"), download.text
-        refreshed = (await client.get("/api/v1/events/" + event_id)).json()
-        token = refreshed["photos"][0]["approval_token"]
+        before = await client.get("/api/v1/exports/pdf/reviewed")
+        assert before.json()["total"] == 0
+        resolved = await client.patch(f"/api/v1/events/{event_id}/context", headers=headers, json={
+            "revision": approved.json()["revision"], "values": {"place": None, "activity": None},
+        })
+        assert resolved.status_code == 200, resolved.text
+        ready = (await client.get("/api/v1/exports/pdf/reviewed")).json()
+        assert ready["total"] == 1 and ready["photos"][0]["photo_id"] == photo_id
+        token = ready["photos"][0]["approval_token"]
         pdf = await client.post("/api/v1/exports/pdf", headers=headers, json={
-            "photos": [{"photo_id": photo_id, "approval_token": token}],
+            "photos": [{"photo_id": photo_id, "approval_token": token}], "reviewed_only": True,
         })
         assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF-"), pdf.text
         queued = await client.post(f"/api/v1/photos/{photo_id}/rescan", headers=headers, json={})

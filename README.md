@@ -35,6 +35,10 @@ trap 'kill "$evidence_worker_pid" 2>/dev/null || true' EXIT
 .venv/bin/python -m app.main
 ~~~
 
+~~~
+apptainer run --contain --cleanenv --no-eval --no-mount cwd,hostfs,bind-paths   --env-file "$evidence_home/apptainer.env"   --bind "$evidence_library/photos:/input/photos:ro"   --bind "$evidence_library/references:/input/references:ro"   --bind "$evidence_home/state:/state:rw"   "$PWD/dist/partner-evidence-pdf-controls.sif"
+~~~
+
 Open [the synthetic review](http://127.0.0.1:8510/), then choose **Connect** and **Scan photos**. **Latest processed photos** shows recent thumbnails and model observations as files finish. Open an event after the scan to review its context. Use **Setup** to confirm the two fictional display names for manual photo tags. Stop the foreground API with Ctrl-C and exit that shell to stop its worker. The synthetic workspace is temporary and may be removed after both processes stop.
 
 In event review, use **Save date** on a photo with an unknown capture date. The saved date appears in the timeline and generated draft. You can edit or clear it without changing the original photo.
@@ -43,9 +47,11 @@ To reuse reviewed caption style, open **Edit caption draft** on a good example, 
 
 To download image and caption pairs, choose **Approve caption** on each photo you want, tick **Include photo in ZIP**, then choose **Download selected pairs** within the event. The ZIP uses matching JPEG preview and UTF-8 text filenames in capture-date order. Changes to the underlying photo or caption context can require a fresh approval.
 
-For a PDF, approve the captions and tick **Include photo in PDF** for up to 50 photos across events. Open **PDF selection** to preview the chronological list, then click **Download PDF**. Each A4 page contains one photo and its approved caption. Undated photos appear last. If the PDF font cannot render a caption character, use the UTF-8 text in the pair ZIP.
+For a PDF, finish the event’s place and activity review, then click **Approve & add to PDF** on the photo or from **Edit caption draft**. Approved photos from reviewed events are included automatically, including after reconnecting. Answering or explicitly skipping both questions completes the required review. **Previous photo** and **Next photo** follow the timeline across events and keep unsaved wording in the current browser session.
 
-**Scan photos** checks the whole folder for changes. It reuses current metadata and successful model observations when the file and relevant processing versions match. It processes new or changed files and retries failed model observations. To force processing for just one existing photo, open its event and choose **Re-scan photo**. If the original file has been replaced, use **Scan photos** to import the new image.
+Use **PDF export** to preview and uncheck photos you want to leave out, then click **Download PDF**. The export uses chronological parts of up to 50 photos, with one photo and approved caption per A4 page and undated photos last. If the PDF font cannot render a caption character, use the UTF-8 text in the pair ZIP.
+
+**Scan photos** checks the whole folder for changes. It reuses current metadata and successful model observations when the file and relevant processing versions match. It processes new or changed files and retries failed model observations. To force processing for just one existing photo, open its event and choose **Re-scan photo** directly below the image. If the original file has been replaced, use **Scan photos** to import the new image.
 
 ## Verify
 

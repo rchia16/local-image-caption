@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Api, backendOrigin, message } from './api'
 import { Review } from './review'
-import type { EventSummary, Health, ID, Job, JobErrors, PdfPhoto, Photo, ReviewEvent, Setup, Timeline } from './types'
+import type { CaptionChanges, CaptionPosition, EventSummary, Health, ID, Job, JobErrors, PdfPhoto, ReviewedPdfPage, ReviewEvent, Setup, Timeline } from './types'
 import { codeLabel, dateLabel, PhotoPreview } from './ui'
 import './style.css'
 
@@ -81,9 +81,28 @@ function Workspace({ connection: { api, health }, route }: { connection: Connect
   const [busy, setBusy] = useState(false)
   const [poll, setPoll] = useState(0)
   const [initialLoad, setInitialLoad] = useState(0)
-  const [pdfSelection, setPdfSelection] = useState<Map<ID, PdfPhoto>>(() => new Map())
+  const [pdfExcluded, setPdfExcluded] = useState<Set<ID>>(() => new Set())
+  const [pdfOffset, setPdfOffset] = useState(0)
+  const [pdfReload, setPdfReload] = useState(0)
+  const [pdfPage, setPdfPage] = useState<ReviewedPdfPage | null>(null)
+  const [pdfError, setPdfError] = useState('')
+  const [pdfLoading, setPdfLoading] = useState(false)
+  const [captionEditorId, setCaptionEditorId] = useState<ID | null>(null)
+  const [captionChanges, setCaptionChanges] = useState<Map<ID, CaptionChanges>>(() => new Map())
   const activeJob = job && ['queued', 'running'].includes(job.state) ? job.id : null
   const reviewId = route === 'review' ? active?.id : undefined
+
+  useEffect(() => {
+    if (route === 'setup') return
+    const controller = new AbortController()
+    setPdfLoading(true)
+    setPdfError('')
+    api.request<ReviewedPdfPage>('/exports/pdf/reviewed?offset=' + pdfOffset, 'GET', undefined, controller.signal)
+      .then((page) => { if (!controller.signal.aborted) setPdfPage(page) })
+      .catch((error) => { if (!controller.signal.aborted) setPdfError(message(error)) })
+      .finally(() => { if (!controller.signal.aborted) setPdfLoading(false) })
+    return () => controller.abort()
+  }, [api, pdfOffset, pdfReload, route])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -116,6 +135,7 @@ function Workspace({ connection: { api, health }, route }: { connection: Connect
             const detail = await api.request<ReviewEvent>('/events/' + reviewId, 'GET', undefined, controller.signal)
             if (!controller.signal.aborted) setActive(detail)
           }
+          if (!controller.signal.aborted) setPdfReload((value) => value + 1)
         }
         if (!controller.signal.aborted) setJob(status)
       } catch (cause) { if (!controller.signal.aborted) setError(message(cause)) }
@@ -133,12 +153,29 @@ function Workspace({ connection: { api, health }, route }: { connection: Connect
   }
 
   async function open(id: ID) {
-    setActive(await api.request<ReviewEvent>('/events/' + id))
+    const detail = await api.request<ReviewEvent>('/events/' + id)
+    setActive(detail)
+    setCaptionEditorId((photoId) => detail.photos.some((photo) => photo.id === photoId) ? photoId : null)
     location.hash = '#review'
+  }
+
+  async function navigateCaption(neighbour: CaptionPosition) {
+    if (neighbour.event_id !== active?.id) await open(neighbour.event_id)
+    setCaptionEditorId(neighbour.photo_id)
+  }
+
+  function changeCaption(photoId: ID, changes: CaptionChanges | null) {
+    setCaptionChanges((existing) => {
+      const next = new Map(existing)
+      if (changes) next.set(photoId, changes)
+      else next.delete(photoId)
+      return next
+    })
   }
 
   async function refresh() {
     setTimeline(await api.request<Timeline>('/events'))
+    setPdfReload((value) => value + 1)
   }
 
   async function startScan(photoId?: ID) {
@@ -150,16 +187,13 @@ function Workspace({ connection: { api, health }, route }: { connection: Connect
     })
   }
 
-  function togglePdf(photo: Photo) {
-    if (!photo.approval_token || !photo.approved_caption) return
-    const selection = new Map(pdfSelection)
-    if (selection.get(photo.id)?.approval_token === photo.approval_token) selection.delete(photo.id)
-    else selection.set(photo.id, {
-      photo_id: photo.id, approval_token: photo.approval_token, caption: photo.approved_caption,
-      capture_date: photo.manual_capture_date ?? photo.local_time?.slice(0, 10) ?? null,
-      local_time: photo.manual_capture_date ? null : photo.local_time,
+  function selectPdf(photoId: ID, selected: boolean) {
+    setPdfExcluded((existing) => {
+      const excluded = new Set(existing)
+      if (selected) excluded.delete(photoId)
+      else excluded.add(photoId)
+      return excluded
     })
-    setPdfSelection(selection)
   }
 
   async function finishReview() {
@@ -181,12 +215,10 @@ function Workspace({ connection: { api, health }, route }: { connection: Connect
         else setInitialLoad((v) => v + 1)
       }}>Reload</button>
     </div>}
-    {pdfSelection.size > 0 && <PdfSelection photos={[...pdfSelection.values()]} disabled={busy}
-      remove={(id) => {
-        const selection = new Map(pdfSelection)
-        selection.delete(id)
-        setPdfSelection(selection)
-      }} download={(photos) => void perform(() => api.downloadPdf(photos))} />}
+    {route !== 'setup' && <PdfSelection page={pdfPage} excluded={pdfExcluded} error={pdfError}
+      disabled={busy || pdfLoading || Boolean(pdfError)}
+      select={selectPdf} changePage={setPdfOffset} reload={() => setPdfReload((value) => value + 1)}
+      download={(photos, part) => void perform(() => api.downloadPdf(photos, part))} />}
     {route === 'setup' && (setup ? <SetupPanel setup={setup} disabled={busy} submit={(names) => void perform(async () => {
       const result = await api.request<Pick<Setup, 'people'>>('/setup', 'PATCH', { names })
       setSetup({ ...setup, people: result.people })
@@ -195,17 +227,26 @@ function Workspace({ connection: { api, health }, route }: { connection: Connect
       <JobPanel key={job.id} api={api} job={job} />}
     {route === 'review' && active && <Review key={active.id} api={api} event={active} events={timeline?.items || []}
       people={setup?.people || []} disabled={busy} perform={perform} open={open} next={finishReview}
-      pdfSelection={pdfSelection} togglePdf={togglePdf} scanActive={Boolean(activeJob)}
+      pdfExcluded={pdfExcluded} selectPdf={selectPdf} scanActive={Boolean(activeJob)}
+      editorId={captionEditorId} setEditorId={setCaptionEditorId} navigateCaption={navigateCaption}
+      captionChanges={captionChanges} changeCaption={changeCaption}
       rescan={(id) => void perform(() => startScan(id))}
       refresh={async () => { await open(active.id); await refresh() }} />}
     {(route === 'timeline' || (route === 'review' && !active)) && <>
       <section className="section-title">
-        <div><h1>Event timeline</h1><p>Scanning checks the library and reuses current results for unchanged photos.</p></div>
+        <div>
+          <h1>Event timeline</h1>
+          <p>Open an event below to review captions or re-scan an individual photo.</p>
+          <p className="small">Scan photos checks the library and reuses current results for unchanged photos.</p>
+        </div>
         <button disabled={busy || Boolean(activeJob)} onClick={() => void perform(() => startScan())}>Scan photos</button>
       </section>
       {job && <JobPanel key={job.id} api={api} job={job} />}
-      {timeline ? <TimelineList api={api} events={timeline.items} disabled={busy}
-        open={(id) => void perform(() => open(id))} /> : <p role="status">Loading events…</p>}
+      {timeline ? <section aria-label="Events to review">
+        {timeline.items.length > 0 && <h2>Events to review</h2>}
+        <TimelineList api={api} events={timeline.items} disabled={busy}
+          open={(id) => void perform(() => open(id))} />
+      </section> : <p role="status">Loading events…</p>}
       {timeline && timeline.next_offset !== null && <button className="secondary" disabled={busy}
         onClick={() => void perform(async () => {
           const later = await api.request<Timeline>('/events?offset=' + timeline.next_offset)
@@ -215,27 +256,44 @@ function Workspace({ connection: { api, health }, route }: { connection: Connect
   </>
 }
 
-function PdfSelection({ photos, disabled, remove, download }: {
-  photos: PdfPhoto[]; disabled: boolean; remove: (id: ID) => void; download: (photos: PdfPhoto[]) => void
+function PdfSelection({ page, excluded, error, disabled, select, changePage, reload, download }: {
+  page: ReviewedPdfPage | null; excluded: ReadonlySet<ID>; error: string; disabled: boolean
+  select: (id: ID, included: boolean) => void; changePage: (offset: number) => void
+  reload: () => void; download: (photos: PdfPhoto[], part?: number) => void
 }) {
-  function compare(a: string | null, b: string | null) {
-    if (a === b) return 0
-    if (a === null) return 1
-    if (b === null) return -1
-    return a < b ? -1 : 1
-  }
-  const ordered = [...photos].sort((a, b) =>
-    compare(a.capture_date, b.capture_date) || compare(a.local_time, b.local_time) || compare(a.photo_id, b.photo_id))
-  return <details className="card pdf-selection">
-    <summary>PDF selection ({photos.length})</summary>
-    <p className="small">One photo per A4 page, with undated photos at the end.</p>
-    <ol>{ordered.map((photo) => <li key={photo.photo_id}>
-      <strong>{dateLabel(photo.capture_date)}</strong>
-      <p>{photo.caption}</p>
-      <button className="secondary" disabled={disabled} onClick={() => remove(photo.photo_id)}>Remove from PDF</button>
-    </li>)}</ol>
-    <button disabled={disabled} onClick={() => download(ordered)}>Download PDF</button>
-  </details>
+  const included = page?.photos.filter((photo) => !excluded.has(photo.photo_id)) ?? []
+  const part = page ? Math.floor(page.offset / page.limit) + 1 : 1
+  return <section className="card pdf-selection" aria-labelledby="pdf-export-title">
+    <div className="actions">
+      <h2 id="pdf-export-title">PDF export</h2>
+      <button disabled={disabled || !page || included.length === 0}
+        onClick={() => download(included, page && page.total > page.limit ? part : undefined)}>Download PDF</button>
+    </div>
+    {error && <div className="actions"><p className="error" role="alert">{error}</p>
+      <button className="secondary" onClick={reload}>Reload PDF selection</button></div>}
+    {!page && !error && <p className="small" role="status">Loading reviewed photos…</p>}
+    {page?.total === 0 && <p className="small">
+      Review the event context and approve a caption to include its photo automatically.
+    </p>}
+    {page && page.total > page.limit && <div className="actions">
+      <button className="secondary" disabled={disabled || !page.offset}
+        onClick={() => changePage(page.offset - page.limit)}>Previous PDF part</button>
+      <span>Part {part} of {Math.ceil(page.total / page.limit)}</span>
+      <button className="secondary" disabled={disabled || page.offset + page.limit >= page.total}
+        onClick={() => changePage(page.offset + page.limit)}>Next PDF part</button>
+    </div>}
+    {page && page.total > 0 && <details>
+      <summary>PDF selection ({included.length})</summary>
+      <p className="small">Reviewed photos are included by default. Uncheck any you want to leave out.</p>
+      <ol start={page.offset + 1}>{page.photos.map((photo) => <li key={photo.photo_id}>
+        <label className="check">
+          <input type="checkbox" checked={!excluded.has(photo.photo_id)} disabled={disabled}
+            onChange={(e) => select(photo.photo_id, e.target.checked)} />Include {dateLabel(photo.capture_date)} photo
+        </label>
+        <p>{photo.caption}</p>
+      </li>)}</ol>
+    </details>}
+  </section>
 }
 
 function JobPanel({ api, job }: { api: Api; job: Job }) {
