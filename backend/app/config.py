@@ -12,6 +12,21 @@ def contains(root: Path, path: Path) -> bool:
     return path.is_relative_to(root)
 
 
+def local_vlm_url(value: str) -> str:
+    url = urlsplit(value)
+    if (
+        url.scheme != "http"
+        or url.hostname not in {"127.0.0.1", "::1"}
+        or url.username is not None
+        or url.path.rstrip("/") != "/v1"
+        or url.query
+        or url.fragment
+        or url.port is None
+    ):
+        raise ValueError("VLM URL must be a loopback HTTP /v1 endpoint")
+    return value.rstrip("/")
+
+
 class Settings(BaseModel):
     mode: Literal["synthetic", "production"]
     data_root: Path
@@ -33,18 +48,7 @@ class Settings(BaseModel):
     @field_validator("vlm_base_url")
     @classmethod
     def validate_vlm_url(cls, value: str) -> str:
-        url = urlsplit(value)
-        if (
-            url.scheme != "http"
-            or url.hostname not in {"127.0.0.1", "::1"}
-            or url.username is not None
-            or url.path.rstrip("/") != "/v1"
-            or url.query
-            or url.fragment
-            or url.port is None
-        ):
-            raise ValueError("VLM URL must be a loopback HTTP /v1 endpoint")
-        return value.rstrip("/")
+        return local_vlm_url(value)
 
     @model_validator(mode="after")
     def validate_roots(self) -> Self:

@@ -8,6 +8,8 @@ Copy [.env.example](../.env.example) outside the checkout and set mode 0600. The
 
 ## GB10 preflight
 
+For a single SIF containing the API, worker and frontend, use the [Apptainer build and launch guide](../deploy/apptainer/README.md).
+
 Confirm both partners’ consent, permission to use the host, trusted local processes and suitable tailnet access before setting APP_CONSENT_CONFIRMED to true. The authentication boundary is Tailscale Serve stripping client-supplied identity headers and connecting to the app over loopback. A process already trusted with local loopback access can reach that boundary. Shared hosts require additional isolation or application authentication before use. Configure both authorised logins exactly in ALLOWED_TAILSCALE_LOGINS, as a comma-separated list. [Tailscale Serve identity headers](https://tailscale.com/docs/features/tailscale-serve#identity-headers)
 
 With authorisation, check the host and running model without modifying services.
@@ -15,16 +17,25 @@ With authorisation, check the host and running model without modifying services.
 ~~~bash
 uname -m
 python3 --version
-ss -ltnp | rg ':(8001|8510|9445)\b'
+ss -ltn | grep -E ':(8001|8510|9445)([[:space:]]|$)'
 curl --fail --max-time 10 http://127.0.0.1:8001/v1/models
 tailscale serve status
 ~~~
 
-Set VLM_BASE_URL to the verified loopback /v1 endpoint and VLM_MODEL to the verified model ID. Check the exact checkpoint licence before activation. With the private environment loaded, run the synthetic-image preflight from backend.
+Check the local listeners and existing Serve mappings before choosing the app ports. Install the backend environment from the checkout's backend directory. If uv is missing, install it in a separate user-owned virtual environment.
 
 ~~~bash
-.venv/bin/python -m app.preflight
+python3 -m venv "$HOME/.venvs/partner-evidence-tools"
+"$HOME/.venvs/partner-evidence-tools/bin/python" -m pip install uv==0.10.8
 ~~~
+
+~~~bash
+cd /path/to/application/backend
+"$HOME/.venvs/partner-evidence-tools/bin/uv" sync --locked --no-install-project
+.venv/bin/python -m app.preflight --model 'MODEL_ID_FROM_THE_LISTING'
+~~~
+
+If uv is already on PATH, use `uv sync --locked --no-install-project`. The smoke test checks the model listing and submits a generated image. Use `--base-url` for a different loopback endpoint. Set VLM_BASE_URL and VLM_MODEL in the private environment for the API and worker, and check the exact checkpoint licence before activation.
 
 Ports 8510 and 9445 are proposed. Choose free ports where needed. After approval, copy the two [user service templates](../deploy/systemd/) into the dedicated account’s systemd user configuration directory and fill in the working directory, environment file and executable paths. Preflight existing Serve mappings and check the CLI syntax on the host. The following commands start only the new units and illustrate a dedicated Serve mapping using the proposed ports. [Tailscale Serve CLI](https://tailscale.com/docs/reference/tailscale-cli/serve)
 

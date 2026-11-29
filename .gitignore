@@ -224,6 +224,7 @@ __marimo__/
 
 # Private evidence and local tooling
 *.zip
+*.sif
 *.sqlite*
 *.db
 *.db-*

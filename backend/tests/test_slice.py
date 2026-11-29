@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from app import preflight
 from app.config import Settings
 from app.db import Database, new_id
 from app.main import create_app
@@ -326,3 +327,33 @@ def test_synthetic_heic_preview():
     original.seek(0)
     with Image.open(io.BytesIO(extract(original)["thumbnail"])) as preview:
         assert preview.format == "JPEG" and preview.size == (32, 24)
+
+
+def test_model_preflight_runs_without_library_settings(monkeypatch, capsys):
+    class SyntheticVision:
+        def __init__(self, base_url, model):
+            assert (base_url, model) == ("http://127.0.0.1:8001/v1", "fixture")
+
+        def ready(self):
+            pass
+
+        def observe(self, jpeg):
+            with Image.open(io.BytesIO(jpeg)) as image:
+                assert image.format == "JPEG" and image.size == (96, 96)
+
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.delenv("APP_DATA_ROOT", raising=False)
+    monkeypatch.delenv("VLM_BASE_URL", raising=False)
+    monkeypatch.setattr(preflight, "LocalVision", SyntheticVision)
+    preflight.main(["--model", "fixture"])
+    assert "schema-valid response" in capsys.readouterr().out
+
+
+def test_model_preflight_rejects_non_loopback(monkeypatch):
+    def unexpected_connection(*_args):
+        pytest.fail("Preflight must reject non-loopback endpoints before connecting")
+
+    monkeypatch.setattr(preflight, "LocalVision", unexpected_connection)
+    with pytest.raises(SystemExit) as result:
+        preflight.main(["--model", "fixture", "--base-url", "http://example.invalid:8001/v1"])
+    assert result.value.code == 2

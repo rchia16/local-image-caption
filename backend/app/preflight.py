@@ -1,22 +1,31 @@
+import argparse
 import io
+import os
 import sys
 
 from PIL import Image, ImageDraw
 
-from app.config import settings_from_env
+from app.config import local_vlm_url
 from app.services.vision import LocalVision
 
 
-def main():
+def main(argv: list[str] | None = None):
+    parser = argparse.ArgumentParser(description="Test a loopback VLM with a synthetic image")
+    parser.add_argument("--model", default=os.environ.get("VLM_MODEL", ""))
+    parser.add_argument("--base-url", default=os.environ.get("VLM_BASE_URL", "http://127.0.0.1:8001/v1"))
+    args = parser.parse_args(argv)
+    if not args.model.strip():
+        parser.error("provide --model or set VLM_MODEL")
     try:
-        settings = settings_from_env()
-        if settings.mode != "production":
-            sys.exit("The local-model preflight requires production configuration.")
+        base_url = local_vlm_url(args.base_url)
+    except ValueError:
+        parser.error("use a loopback HTTP /v1 URL with an explicit port")
+    try:
         fixture = Image.new("RGB", (96, 96), "white")
         ImageDraw.Draw(fixture).rectangle((25, 25, 71, 71), fill="green")
         jpeg = io.BytesIO()
         fixture.save(jpeg, format="JPEG")
-        vision = LocalVision(settings.vlm_base_url, settings.vlm_model)
+        vision = LocalVision(base_url, args.model)
         vision.ready()
         vision.observe(jpeg.getvalue())
     except Exception:

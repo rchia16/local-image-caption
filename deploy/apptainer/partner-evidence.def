@@ -1,0 +1,152 @@
+Bootstrap: docker
+From: node:22-bookworm-slim
+Stage: frontend
+
+%files
+    frontend/package.json      /build/frontend/package.json
+    frontend/package-lock.json /build/frontend/package-lock.json
+    frontend/index.html        /build/frontend/index.html
+    frontend/tsconfig.json     /build/frontend/tsconfig.json
+    frontend/vite.config.ts    /build/frontend/vite.config.ts
+    frontend/src              /build/frontend/src
+
+%post
+    set -eu
+    cd /build/frontend
+    npm ci --no-audit --no-fund
+    npm run build
+
+Bootstrap: docker
+From: python:3.12-slim-bookworm
+Stage: runtime
+
+%files from frontend
+    /build/frontend/dist /opt/partner-evidence/frontend/dist
+
+%files
+    backend/pyproject.toml /opt/partner-evidence/backend/pyproject.toml
+    backend/uv.lock        /opt/partner-evidence/backend/uv.lock
+    backend/app            /opt/partner-evidence/backend/app
+    backend/migrations     /opt/partner-evidence/backend/migrations
+
+%post
+    set -eu
+    mkdir -p /input/photos /input/references /state
+    cd /opt/partner-evidence/backend
+    python -m venv /tmp/evidence-build-tools
+    /tmp/evidence-build-tools/bin/python -m pip install --no-cache-dir uv==0.10.8
+    UV_NO_CACHE=1 /tmp/evidence-build-tools/bin/uv sync --locked --no-dev --no-install-project --python /usr/local/bin/python3
+    rm -rf /tmp/evidence-build-tools
+    find app -type d -name __pycache__ -prune -exec rm -rf {} +
+
+%environment
+    export PYTHONUNBUFFERED=1
+    export PYTHONDONTWRITEBYTECODE=1
+
+%runscript
+    #!/bin/bash
+    set -eu
+    cd /opt/partner-evidence/backend
+    python=.venv/bin/python
+    mode=all
+    if (( $# )); then
+        mode=$1
+        shift
+    fi
+    case "$mode" in
+        api)       exec "$python" -m app.main "$@" ;;
+        worker)    exec "$python" -m app.worker "$@" ;;
+        preflight) exec "$python" -m app.preflight "$@" ;;
+        all)
+            if (( $# )); then
+                echo "The all mode takes no arguments." >&2
+                exit 2
+            fi
+            ;;
+        *)
+            echo "Usage: apptainer run IMAGE [all|api|worker|preflight]" >&2
+            exit 2
+            ;;
+    esac
+
+    api_pid=
+    worker_pid=
+    stop_children() {
+        trap '' INT TERM HUP
+        for pid in "$api_pid" "$worker_pid"; do
+            if [ -n "$pid" ]; then
+                kill -TERM "$pid" 2>/dev/null || true
+            fi
+        done
+        wait || true
+    }
+    trap stop_children EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+
+    "$python" -m app.main &
+    api_pid=$!
+    "$python" -m app.worker &
+    worker_pid=$!
+    status=0
+    wait -n "$api_pid" "$worker_pid" || status=$?
+    if [ "$status" -eq 0 ]; then
+        echo "An app process exited unexpectedly." >&2
+        status=1
+    fi
+    exit "$status"
+
+%test
+    set -eu
+    cd /opt/partner-evidence/backend
+    .venv/bin/python -B - <<'PY'
+import asyncio
+import tempfile
+from pathlib import Path
+
+import httpx
+from app.config import Settings
+from app.db import Database
+from app.main import create_app
+from app.services.importer import run_next
+from app.services.vision import MockVision
+from app.synthetic import initialise, manifest_for
+
+
+async def check(root):
+    initialise(root)
+    origin = "http://127.0.0.1:8510"
+    settings = Settings(
+        mode="synthetic", auth_mode="dev", origins={origin},
+        data_root=root / "state", photos_root=root / "photos", references_root=root / "references",
+    )
+    app = create_app(settings)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=origin) as client:
+        shell = await client.get("/")
+        assert shell.status_code == 200 and "./assets/" in shell.text
+        headers = {"Origin": origin, "X-Evidence-Request": "review"}
+        job = await client.post("/api/v1/jobs/scan", headers=headers, json={})
+        assert job.status_code == 202, job.text
+        db = Database(settings.data_root)
+        assert run_next(settings, db, manifest_for(settings), MockVision())
+        status = (await client.get("/api/v1/jobs/" + job.json()["id"])).json()
+        assert status["state"] == "complete" and status["processed"] == 4 and not status["errors"], status
+        timeline = (await client.get("/api/v1/events")).json()["items"]
+        assert [item["count"] for item in timeline] == [2, 1, 1]
+
+
+with tempfile.TemporaryDirectory(prefix="evidence-image-test-") as tmp:
+    asyncio.run(check(Path(tmp) / "fixture"))
+print("Synthetic image test passed")
+PY
+
+%labels
+    Name Partner Evidence Builder
+
+%help
+    apptainer run IMAGE [all|api|worker|preflight]
+    Default mode runs the API and worker in the foreground.
+    Run with a private environment file and explicit library and state binds.
+    The app uses the existing host VLM through loopback.
