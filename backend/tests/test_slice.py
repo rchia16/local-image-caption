@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+import app.db as database_module
 from app import preflight
 from app.config import Settings
 from app.db import Database, new_id
@@ -219,8 +220,60 @@ def test_model_offline_leaves_manual_review(settings):
     vision = LocalVision("http://127.0.0.1:8001/v1", "fixture", httpx.MockTransport(offline))
     result = scan(api, settings, vision)
     assert result["errors"] == {"model_unavailable": 4}
+    assert len(result["recent_outputs"]) == 4
+    assert all(p["observation"] is None and p["error_code"] == "model_unavailable" for p in result["recent_outputs"])
     photos = event(api, timeline(api)[0]["id"])["photos"]
     assert all(p["observation"] is None and p["error_code"] == "model_unavailable" for p in photos)
+
+
+def test_scan_outputs_are_available_before_event_grouping(settings):
+    api = client(settings)
+    job_id = api.post("/api/v1/jobs/scan", headers=WRITE, json={}).json()["id"]
+    path = f"/api/v1/jobs/{job_id}"
+    assert api.get(path).json()["recent_outputs"] == []
+    checked_in_progress = False
+
+    class ReviewingVision(MockVision):
+        def observe(self, jpeg):
+            nonlocal checked_in_progress
+            if not checked_in_progress:
+                response = api.get(path)
+                current = response.json()
+                if current["processed"] == 1:
+                    assert response.headers["cache-control"] == "no-store"
+                    assert current["state"] == "running"
+                    assert timeline(api) == []
+                    output, = current["recent_outputs"]
+                    assert output["observation"]["visible_activity"] == "Sitting beside a table"
+                    assert output["error_code"] is None
+                    assert api.get(f"/api/v1/photos/{output['photo_id']}/thumbnail").status_code == 200
+                    checked_in_progress = True
+            return super().observe(jpeg)
+
+    worker_pass(settings, ReviewingVision())
+    assert checked_in_progress
+    done = api.get(path).json()
+    assert done["state"] == "complete" and len(done["recent_outputs"]) == 4
+
+
+def test_scan_outputs_migration_preserves_existing_job(settings, tmp_path, monkeypatch):
+    old_migrations = tmp_path / "old-migrations"
+    old_migrations.mkdir()
+    migrations = database_module.MIGRATIONS
+    first = migrations / "001_initial.sql"
+    (old_migrations / first.name).write_text(first.read_text())
+    monkeypatch.setattr(database_module, "MIGRATIONS", old_migrations)
+    db = Database(settings.data_root)
+    db.migrate()
+    job_id = new_id()
+    with db.connect(write=True) as conn:
+        conn.execute("INSERT INTO jobs(id,state,total) VALUES (?,'complete',1)", (job_id,))
+        conn.execute("INSERT INTO job_items(job_id,relative_path,status) VALUES (?,'fixture.jpg','ok')", (job_id,))
+
+    monkeypatch.setattr(database_module, "MIGRATIONS", migrations)
+    response = client(settings).get(f"/api/v1/jobs/{job_id}").json()
+    assert response["processed"] == 1 and response["state"] == "complete"
+    assert response["recent_outputs"] == []
 
 
 def test_local_vision_validates_and_retries():

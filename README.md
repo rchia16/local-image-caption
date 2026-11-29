@@ -35,7 +35,7 @@ trap 'kill "$evidence_worker_pid" 2>/dev/null || true' EXIT
 .venv/bin/python -m app.main
 ~~~
 
-Open [the synthetic review](http://127.0.0.1:8510/), then choose **Connect**, **Scan photos** and the first event. Use **Setup** to confirm the two fictional display names for manual photo tags. Stop the foreground API with Ctrl-C and exit that shell to stop its worker. The synthetic workspace is temporary and may be removed after both processes stop.
+Open [the synthetic review](http://127.0.0.1:8510/), then choose **Connect** and **Scan photos**. **Latest processed photos** shows recent thumbnails and model observations as files finish. Open an event after the scan to review its context. Use **Setup** to confirm the two fictional display names for manual photo tags. Stop the foreground API with Ctrl-C and exit that shell to stop its worker. The synthetic workspace is temporary and may be removed after both processes stop.
 
 ## Verify
 

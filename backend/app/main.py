@@ -138,7 +138,26 @@ def create_app(settings: Settings) -> FastAPI:
             SELECT status,error_code,COUNT(*) AS count FROM job_items WHERE job_id=? GROUP BY status,error_code
         """, (job_id,)))
         errors = Counter({item["error_code"]: item["count"] for item in items if item["error_code"]})
-        return dict(row) | {"processed": sum(item["count"] for item in items), "errors": dict(errors)}
+        recent = conn.execute("""
+            SELECT p.id AS photo_id, p.local_time, j.error_code,
+                   CASE WHEN j.status='ok' THEN o.payload END AS payload
+            FROM job_items j JOIN photos p ON p.id=j.photo_id
+            LEFT JOIN observations o ON o.photo_id=p.id
+            WHERE j.job_id=? AND j.photo_id IS NOT NULL
+            ORDER BY j.rowid DESC LIMIT 6
+        """, (job_id,))
+        outputs = {}
+        for item in recent:
+            if item["photo_id"] in outputs:
+                continue
+            entry = dict(item)
+            payload = entry.pop("payload")
+            entry["observation"] = json.loads(payload) if payload else None
+            outputs[item["photo_id"]] = entry
+        return dict(row) | {
+            "processed": sum(item["count"] for item in items),
+            "errors": dict(errors), "recent_outputs": list(outputs.values()),
+        }
 
     @app.get("/api/v1/jobs/latest")
     def latest_job():

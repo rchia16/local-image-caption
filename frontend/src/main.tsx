@@ -166,7 +166,7 @@ function Workspace({ connection: { api, health }, route }: { connection: Connect
         <div><h1>Event timeline</h1><p>Review the place and activity for each event, then check the caption drafts.</p></div>
         <button disabled={busy || Boolean(activeJob)} onClick={() => void perform(async () => {
           const queued = await api.request<{ id: ID }>('/jobs/scan', 'POST', {})
-          setJob({ ...queued, state: 'queued', total: 0, processed: 0, errors: {}, error_code: null })
+          setJob({ ...queued, state: 'queued', total: 0, processed: 0, errors: {}, error_code: null, recent_outputs: [] })
         })}>Scan photos</button>
       </section>
       {job && <JobPanel key={job.id} api={api} job={job} />}
@@ -201,6 +201,26 @@ function JobPanel({ api, job }: { api: Api; job: Job }) {
       {job.error_code && <span>{codeLabel(job.error_code)}</span>}
       {Object.entries(job.errors).map(([code, count]) => <span key={code}>{codeLabel(code)} ({count})</span>)}
     </div>
+    {Boolean(job.recent_outputs?.length) && <>
+      <h2 className="scan-outputs-heading">Latest processed photos</h2>
+      <p className="small">Model observations are suggestions for review. After the scan, open an event in the timeline to review context and prepare captions.</p>
+      <ul className="scan-outputs">
+        {job.recent_outputs.map((item) => {
+          const observation = item.observation
+          const clues = [...(observation?.visible_signage || []), ...(observation?.visible_landmarks || [])]
+          return <li key={item.photo_id} className="scan-output">
+            <PhotoPreview api={api} id={item.photo_id} label="Processed photo" />
+            <div>
+              <strong>{dateLabel(item.local_time)}</strong>
+              {observation?.scene && <p>{observation.scene}</p>}
+              {observation?.visible_activity && <p>{observation.visible_activity}</p>}
+              {clues.length > 0 && <p className="small">Visible clues · {clues.join(' · ')}</p>}
+              {item.error_code && <p className="small">{codeLabel(item.error_code)}</p>}
+            </div>
+          </li>
+        })}
+      </ul>
+    </>}
     {['complete', 'failed'].includes(job.state) && Object.keys(job.errors).length > 0 && <>
       <button className="secondary" disabled={busy} onClick={() => files ? setFiles(null) : void load()}>
         {files ? 'Hide file issues' : 'Show file issues'}

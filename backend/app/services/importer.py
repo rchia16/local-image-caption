@@ -124,6 +124,7 @@ def _process(settings, db, manifest, vision, job_id):
         if relative in done:
             continue
         code = None
+        photo_id = None
         try:
             photo_id = _index(settings, db, relative, manifest)
             if photo_id in attempted:
@@ -173,8 +174,8 @@ def _process(settings, db, manifest, vision, job_id):
             code = "source_unavailable"
         with db.connect(write=True) as conn:
             conn.execute(
-                "INSERT INTO job_items(job_id,relative_path,status,error_code) VALUES (?,?,?,?)",
-                (job_id, _db_path(relative), "error" if code else "ok", code),
+                "INSERT INTO job_items(job_id,relative_path,status,error_code,photo_id) VALUES (?,?,?,?,?)",
+                (job_id, _db_path(relative), "error" if code else "ok", code, photo_id),
             )
 
     while True:

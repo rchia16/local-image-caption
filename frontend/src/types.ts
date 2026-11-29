@@ -8,6 +8,11 @@ export type Health = { status: 'ok'; synthetic: boolean }
 export type Job = {
   id: ID; state: 'queued' | 'running' | 'complete' | 'failed'; total: number
   processed: number; errors: Record<string, number>; error_code: string | null
+  recent_outputs: ScanOutput[]
+}
+export type ScanOutput = {
+  photo_id: ID; local_time: string | null; error_code: string | null
+  observation: Observation | null
 }
 export type JobErrors = { items: { path: string; code: string }[]; next_offset: number | null }
 export type EventSummary = {

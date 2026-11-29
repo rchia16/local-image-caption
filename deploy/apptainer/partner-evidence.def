@@ -133,6 +133,7 @@ async def check(root):
         assert run_next(settings, db, manifest_for(settings), MockVision())
         status = (await client.get("/api/v1/jobs/" + job.json()["id"])).json()
         assert status["state"] == "complete" and status["processed"] == 4 and not status["errors"], status
+        assert len(status["recent_outputs"]) == 4
         timeline = (await client.get("/api/v1/events")).json()["items"]
         assert [item["count"] for item in timeline] == [2, 1, 1]
 

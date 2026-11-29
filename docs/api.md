@@ -8,7 +8,7 @@ FastAPI exposes its OpenAPI document at authenticated GET /api/v1/openapi.json. 
 | GET /setup | Configured reference-folder labels, sample counts, warnings and confirmed display names |
 | PATCH /setup | Confirm the ordered two display names using names |
 | POST /jobs/scan or /jobs/process | Enqueue the same incremental import and observation job. Body is an empty object. An active job returns its existing ID |
-| GET /jobs/latest or /jobs/{id} | State, counters and sanitised error counts |
+| GET /jobs/latest or /jobs/{id} | State, counters, sanitised error counts and recent processed photo IDs, capture times and model observations. Results appear as files finish, before event grouping |
 | GET /jobs/{id}/errors | Authorised, paginated file issues with paths relative to the photo library |
 | GET /events | Chronological summaries. offset and limit control paging, with undated events at the end |
 | GET /events/{id} | Photos, EXIF/GPS metadata, observations, question status, context and caption drafts |

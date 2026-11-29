@@ -6,7 +6,7 @@
 |---|---|
 | 0 | FastAPI, SQLite, React/Vite, pinned dependencies and generated synthetic library |
 | 1 | Read-only JPEG/PNG import with optional HEIC decoder, metadata and private thumbnails, incremental job recovery and local or mock vision |
-| 2 | Event timeline, suggested groups and manual moves, event-level place and activity review, persistent answers and editable caption drafts |
+| 2 | Event timeline, live scan previews, suggested groups and manual moves, event-level place and activity review, persistent answers and editable caption drafts |
 | 3 | Configurable reference discovery, display-name confirmation and manual per-photo tags. Optional local matching is pending |
 | 4 | Caption drafts and manual wording work. Selection, final approval, PDF/CSV export and photo-specific context overrides are pending |
 | 5 | Same-origin static serving, access guards, manual Pages workflow and GB10 templates prepared. The ARM64 Apptainer SIF has passed synthetic build and runtime checks. Live verification is pending |
@@ -19,7 +19,7 @@ Verified locally on Linux ARM64 with Python 3.12 and Node 22. Use the commands i
 
 | Command | Result |
 |---|---|
-| backend/ .venv/bin/python -m pytest -q | 13 passed, including the standalone model preflight. One Starlette warning about its test client’s HTTPX compatibility path |
+| backend/ .venv/bin/python -m pytest -q | 15 passed, including the standalone model preflight, live outputs before grouping and migration of existing job state. One Starlette warning about its test client’s HTTPX compatibility path |
 | backend/ .venv/bin/python -m ruff check . | Passed |
 | frontend/ npm ci | Installed from the lockfile. The npm audit reported zero vulnerabilities |
 | frontend/ npm run lint and npm run typecheck | Passed |

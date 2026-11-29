@@ -61,6 +61,11 @@ input[type="checkbox"] { width: 1.15rem; height: 1.15rem; flex: none; }
 .job span { color: var(--muted); }
 .job-panel button { margin-top: .5rem; }
 .file-issues { padding-left: 1.05rem; overflow-wrap: anywhere; }
+.scan-outputs-heading { margin-top: 1rem; }
+.scan-outputs { list-style: none; padding: 0; margin: 0; display: grid; gap: .65rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16.5rem), 1fr)); }
+.scan-output { display: grid; grid-template-columns: 5rem minmax(0, 1fr); align-items: start; gap: .6rem; border: 1px solid var(--border); border-radius: .5rem; padding: .5rem; overflow-wrap: anywhere; }
+.scan-output .preview { border-radius: .25rem; }
+.scan-output p { margin: .15rem 0; }
 .timeline { list-style: none; margin: 0 0 1rem; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 21rem), 1fr)); gap: .8rem; }
 .event-card { width: 100%; display: grid; grid-template-columns: minmax(5.8rem, 33%) 1fr; gap: .7rem; align-items: center; text-align: left; padding: .55rem; min-height: 6.75rem; border-color: var(--border); background: white; color: #162b32; border-radius: .75rem; }
 .event-card:hover { border-color: var(--accent); background: #f7fffd; }
