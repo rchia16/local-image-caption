@@ -9,7 +9,7 @@
 | 2 | Event timeline, live scan previews, manual capture dates for undated photos, suggested groups and manual moves, event-level place and activity review, persistent answers and editable caption drafts |
 | 3 | Configurable reference discovery, display-name confirmation and manual per-photo tags. Optional local matching is pending |
 | 4 | Caption drafts, wording examples, one-event JPEG/text ZIP downloads and chronological PDF downloads across events work. Both exports require explicit approval and selection. CSV export and other photo-specific context overrides are pending |
-| 5 | Same-origin static serving, access guards, manual Pages workflow and GB10 templates prepared. The ARM64 Apptainer SIF has passed synthetic build and runtime checks. Live verification is pending |
+| 5 | Same-origin static serving, access guards and GB10 templates prepared. Pages workflow configured for pushes to main and manual runs. The ARM64 Apptainer SIF has passed synthetic build and runtime checks. The first automatic Pages deployment is pending |
 
 The review uses capture timestamps, GPS and matching visible landmark or signage text when deriving place suggestions. Context and relationship wording require explicit confirmation. Unknown values remain valid.
 

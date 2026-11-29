@@ -1,5 +1,7 @@
 name: Publish static Pages shell
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
