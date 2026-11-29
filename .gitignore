@@ -221,3 +221,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Private evidence and local tooling
+*.zip
+*.sqlite*
+*.db
+*.db-*
+.env.*
+!.env.example
+node_modules/
+test-results/
+playwright-report/

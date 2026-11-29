@@ -1,0 +1,16 @@
+[Unit]
+Description=Partner Evidence Builder worker
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/application/backend
+EnvironmentFile=/path/to/private/evidence.env
+ExecStart=/path/to/application/backend/.venv/bin/python -m app.worker
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
