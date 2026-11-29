@@ -4,6 +4,10 @@ A private photo review tool for preparing a couple’s photographic evidence. Im
 
 The [product specification](README_.md) describes the full project. [Implementation status](docs/implementation-status.md) records which phases are working and what was tested.
 
+## Run on the GB10 with Apptainer
+
+Follow the [Apptainer build and launch guide](deploy/apptainer/README.md) to build the image, check the local model and configure private storage. If you already have the image, go straight to [Configure and start](deploy/apptainer/README.md#configure-and-start) for the full `apptainer run` command.
+
 ## Run a synthetic review
 
 Use Python 3.11 or newer, Node 22.12 or newer and uv 0.10.8. Run from the repository root.
