@@ -1,4 +1,4 @@
-import type { ID } from './types'
+import type { ID, PdfPhoto } from './types'
 
 export function backendOrigin(input: string, pageOrigin: string): string {
   const value = input.trim()
@@ -22,8 +22,8 @@ export class ApiError extends Error {
 export class Api {
   constructor(readonly origin: string) {}
 
-  async request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
-    const response = await this.fetch(path, method, body, signal)
+  async request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal, timeoutMs?: number): Promise<T> {
+    const response = await this.fetch(path, method, body, signal, timeoutMs)
     if (!response.headers.get('content-type')?.includes('application/json')) {
       throw new Error('The address did not return an evidence review API. Check the private address.')
     }
@@ -34,8 +34,36 @@ export class Api {
     return (await this.fetch('/photos/' + id + '/thumbnail', 'GET', undefined, signal)).blob()
   }
 
-  private async fetch(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
-    const deadline = AbortSignal.timeout(12_000)
+  async downloadPairs(eventId: ID, revision: number, photoIds: ID[]): Promise<void> {
+    await this.download('/exports/pairs', { event_id: eventId, revision, photo_ids: photoIds },
+      'application/zip', 'image-caption-pairs.zip')
+  }
+
+  async downloadPdf(photos: PdfPhoto[]): Promise<void> {
+    await this.download('/exports/pdf', {
+      photos: photos.map(({ photo_id, approval_token }) => ({ photo_id, approval_token })),
+    }, 'application/pdf', 'photographic-evidence.pdf')
+  }
+
+  private async download(path: string, body: unknown, contentType: string, filename: string): Promise<void> {
+    const response = await this.fetch(
+      path, 'POST', body, undefined, 30_000,
+    )
+    if (!response.headers.get('content-type')?.startsWith(contentType)) {
+      throw new Error('The private backend did not return the requested export.')
+    }
+    const url = URL.createObjectURL(await response.blob())
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    document.body.append(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1_000)
+  }
+
+  private async fetch(path: string, method: string, body?: unknown, signal?: AbortSignal, timeoutMs = 12_000): Promise<Response> {
+    const deadline = AbortSignal.timeout(timeoutMs)
     const response = await fetch(this.origin + '/api/v1' + path, {
       method, body: body === undefined ? undefined : JSON.stringify(body),
       headers: body === undefined ? undefined : { 'Content-Type': 'application/json', 'X-Evidence-Request': 'review' },

@@ -9,9 +9,10 @@ export type Job = {
   id: ID; state: 'queued' | 'running' | 'complete' | 'failed'; total: number
   processed: number; errors: Record<string, number>; error_code: string | null
   recent_outputs: ScanOutput[]
+  target_photo_id: ID | null
 }
 export type ScanOutput = {
-  photo_id: ID; local_time: string | null; error_code: string | null
+  photo_id: ID; local_time: string | null; manual_capture_date: string | null; error_code: string | null
   observation: Observation | null
 }
 export type JobErrors = { items: { path: string; code: string }[]; next_offset: number | null }
@@ -38,9 +39,15 @@ export type Observation = {
 }
 export type Photo = {
   id: ID; local_time: string | null; utc_time: string | null; offset_minutes: number | null
+  manual_capture_date: string | null
   latitude: number | null; longitude: number | null; orientation: number | null; size: number
   observation_status: 'ok' | 'error' | null; error_code: string | null; observation: Observation | null
   tags: { slot: number; status: TagState; display_name: string }[]
-  draft: string | null; caption: string | null
+  draft: string | null; caption: string | null; use_as_example: boolean
+  approved_caption: string | null; approval_token: ID | null
+}
+export type PdfPhoto = {
+  photo_id: ID; approval_token: ID; caption: string
+  capture_date: string | null; local_time: string | null
 }
 export type ReviewEvent = { id: ID; revision: number; manual: number; photos: Photo[]; questions: Question[]; context: Context[] }

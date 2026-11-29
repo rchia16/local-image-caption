@@ -37,6 +37,8 @@ cd /path/to/application/backend
 
 If uv is already on PATH, use `uv sync --locked --no-install-project`. The smoke test checks the model listing and submits a generated image. Use `--base-url` for a different loopback endpoint. Set VLM_BASE_URL and VLM_MODEL in the private environment for the API and worker, and check the exact checkpoint licence before activation.
 
+Review the local model service’s request logging before enabling real processing. Caption wording requests send explicitly selected example text to that loopback service.
+
 Ports 8510 and 9445 are proposed. Choose free ports where needed. After approval, copy the two [user service templates](../deploy/systemd/) into the dedicated account’s systemd user configuration directory and fill in the working directory, environment file and executable paths. Preflight existing Serve mappings and check the CLI syntax on the host. The following commands start only the new units and illustrate a dedicated Serve mapping using the proposed ports. [Tailscale Serve CLI](https://tailscale.com/docs/reference/tailscale-cli/serve)
 
 ~~~bash
@@ -61,5 +63,7 @@ After separate approval, inspect git status, changed files, Git history and fron
 Stop both new app units for a consistent offline backup. Use SQLite’s backup facility or copy the state directory while both processes are stopped. Keep the backup and environment encrypted or in equivalent private storage and restrict access to the two authorised people. Test restoration into a separate private directory before replacing anything. To purge application state, stop both app units, verify APP_DATA_ROOT is the dedicated state directory and use an authorised local removal procedure on that directory and any chosen backups. This clears indexed metadata, thumbnails, observations, edits and drafts. Originals, references and the archive are separate paths.
 
 ## Licence inventory
+
+PDF export uses ReportLab under its BSD licence and the bundled Bitstream Vera font. [ReportLab package metadata](https://pypi.org/project/reportlab/5.1.2/)
 
 Pillow uses the HPND licence. The pillow-heif source uses BSD-3-Clause. Review the bundled-library notices for the installed wheel. The official Qwen3-VL-8B-Instruct checkpoint is published under Apache 2.0. Confirm the actual configured checkpoint and its licence separately. The mock uses generated shapes and ships no model weights. Optional face matching remains a later phase. [Pillow licence](https://github.com/python-pillow/Pillow/blob/main/LICENSE) · [pillow-heif notices](https://github.com/bigcat88/pillow_heif/blob/master/LICENSES_bundled.txt) · [Qwen model card](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct)

@@ -118,6 +118,12 @@ def check_revision(conn, event_id, expected):
 
 def edit_context(conn, event_id, field, value, status, revision, actor):
     source = "user_confirmed" if status == "confirmed" else "unknown"
+    old = conn.execute("""
+        SELECT value FROM context_values WHERE event_id=? AND field=? AND status='confirmed'
+    """, (event_id, field)).fetchone()
+    if (old[0] if old else None) != (value if status == "confirmed" else None):
+        conn.execute("DELETE FROM pair_approvals WHERE photo_id IN (SELECT id FROM photos WHERE event_id=?)",
+                     (event_id,))
     conn.execute("""
         INSERT INTO context_values(event_id, field, value, source, status, revision)
         VALUES (?, ?, ?, ?, ?, ?)
@@ -169,6 +175,7 @@ def move(conn, body: MovePhotos, actor: str):
     else:
         target = _create(conn, manual=True)
     conn.executemany("UPDATE photos SET event_id=? WHERE id=?", [(target, photo_id) for photo_id in wanted])
+    conn.executemany("DELETE FROM pair_approvals WHERE photo_id=?", [(photo_id,) for photo_id in wanted])
     conn.execute(
         "UPDATE events SET revision=revision+1, manual=1 WHERE id IN (?,?)",
         (body.source_id, target),
@@ -187,7 +194,8 @@ def read_context(conn, event_id):
 
 def timeline(conn, offset, limit):
     return [dict(row) for row in conn.execute("""
-        SELECT e.id,e.revision,e.manual,MIN(p.local_time) AS date,COUNT(p.id) AS count,
+        SELECT e.id,e.revision,e.manual,MIN(COALESCE(p.manual_capture_date,p.local_time)) AS date,
+               COUNT(p.id) AS count,
                (SELECT COUNT(*) FROM questions q WHERE q.event_id=e.id AND q.status='open') AS open_questions,
                MIN(p.id) AS thumbnail_id
         FROM events e JOIN photos p ON p.event_id=e.id

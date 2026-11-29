@@ -14,20 +14,26 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.auth import protect
 from app.config import Settings, settings_from_env
-from app.db import Database
+from app.db import Database, new_id
 from app.schemas import (
     Answer,
     CaptionEdit,
+    CaptionWording,
+    CaptureDateEdit,
     ContextPatch,
     Empty,
     MovePhotos,
     Names,
     OpaqueID,
+    PairApproval,
+    PairExport,
+    PdfExport,
     Tags,
 )
-from app.services import captions, events, people, questions
+from app.services import captions, events, pair_exports, pdf_exports, people, questions
 from app.services.events import ReviewIssue
 from app.services.importer import enqueue
+from app.services.vision import LocalVision, MockVision, VisionIssue, model_slot
 from app.synthetic import manifest_for
 
 MESSAGES = {
@@ -44,6 +50,20 @@ MESSAGES = {
     "names_not_confirmed": "Confirm the two display names before tagging photos.",
     "split_requires_remaining_photo": "Leave at least one photo in the original event.",
     "event_size_limit": "The destination event would contain more than 500 photos.",
+    "capture_date_known": "This photo already has a capture date from EXIF.",
+    "caption_context_required": "Confirm context or a photo date before requesting caption wording.",
+    "caption_example_required": "Save a caption on another photo and mark it as a wording example first.",
+    "caption_example_text_required": "Save wording before marking a caption as an example.",
+    "model_busy": "The local model is busy. Try again after photo processing finishes.",
+    "model_unavailable": "The local model could not be reached.",
+    "model_timeout": "The local model timed out.",
+    "invalid_model_response": "The local model returned an invalid wording choice.",
+    "approval_caption_required": "Save or confirm a caption before approving this photo.",
+    "pairs_require_approval": "One or more selected photos need caption approval. Reload the event and review them.",
+    "pdf_approval_changed": "A selected approval changed. Review the photo and select it again before downloading.",
+    "pdf_unsupported_caption_characters": "The PDF font cannot render some caption characters. The image–caption ZIP preserves the full text.",
+    "pdf_caption_too_long": "A selected caption is too long to fit below its photo on an A4 page.",
+    "scan_busy": "Another scan is queued or running. Wait for it to finish before starting a different scan.",
 }
 
 
@@ -117,6 +137,11 @@ def create_app(settings: Settings) -> FastAPI:
             for ref, name in zip(references, body.names, strict=True):
                 if ref["slot"] in old and old[ref["slot"]]["display_name"] != name:
                     conn.execute("""
+                        DELETE FROM pair_approvals WHERE photo_id IN (
+                            SELECT photo_id FROM person_tags WHERE slot=? AND status='confirmed'
+                        )
+                    """, (ref["slot"],))
+                    conn.execute("""
                         UPDATE events SET revision=revision+1 WHERE id IN (
                             SELECT p.event_id FROM photos p JOIN person_tags t ON t.photo_id=p.id
                             WHERE t.slot=? AND t.status='confirmed'
@@ -131,7 +156,7 @@ def create_app(settings: Settings) -> FastAPI:
             return {"id": enqueue(conn)}
 
     def job(conn, job_id):
-        row = conn.execute("SELECT id,state,total,error_code FROM jobs WHERE id=?", (job_id,)).fetchone()
+        row = conn.execute("SELECT id,state,total,error_code,target_photo_id FROM jobs WHERE id=?", (job_id,)).fetchone()
         if not row:
             raise ReviewIssue("job_not_found", 404)
         items = list(conn.execute("""
@@ -139,7 +164,7 @@ def create_app(settings: Settings) -> FastAPI:
         """, (job_id,)))
         errors = Counter({item["error_code"]: item["count"] for item in items if item["error_code"]})
         recent = conn.execute("""
-            SELECT p.id AS photo_id, p.local_time, j.error_code,
+            SELECT p.id AS photo_id, p.local_time, p.manual_capture_date, j.error_code,
                    CASE WHEN j.status='ok' THEN o.payload END AS payload
             FROM job_items j JOIN photos p ON p.id=j.photo_id
             LEFT JOIN observations o ON o.photo_id=p.id
@@ -198,11 +223,16 @@ def create_app(settings: Settings) -> FastAPI:
             if not event:
                 raise ReviewIssue("event_not_found", 404)
             photos = conn.execute("""
-                SELECT p.id,p.local_time,p.utc_time,p.offset_minutes,p.latitude,p.longitude,p.orientation,p.size,
-                       o.payload,o.status AS observation_status,o.error_code,c.edited_text
+                SELECT p.id,p.local_time,p.manual_capture_date,p.utc_time,p.offset_minutes,
+                       p.latitude,p.longitude,p.orientation,p.size,
+                       o.payload,o.status AS observation_status,o.error_code,c.edited_text,
+                       COALESCE(c.use_as_example,0) AS use_as_example,
+                       a.caption AS approved_caption,a.approval_token
                 FROM photos p LEFT JOIN observations o ON o.photo_id=p.id
-                LEFT JOIN captions c ON c.photo_id=p.id WHERE p.event_id=?
-                ORDER BY p.local_time IS NULL,p.local_time,p.id
+                LEFT JOIN captions c ON c.photo_id=p.id
+                LEFT JOIN pair_approvals a ON a.photo_id=p.id WHERE p.event_id=?
+                ORDER BY COALESCE(p.manual_capture_date,substr(p.local_time,1,10)) NULLS LAST,
+                         p.local_time NULLS LAST,p.id
             """, (event_id,)).fetchall()
             context = events.read_context(conn, event_id)
             tags = {}
@@ -220,8 +250,10 @@ def create_app(settings: Settings) -> FastAPI:
                 entry["observation"] = json.loads(entry.pop("payload")) if row["payload"] else None
                 entry.pop("payload", None)
                 entry["caption"] = entry.pop("edited_text")
+                entry["use_as_example"] = bool(entry["use_as_example"])
                 entry["draft"] = captions.draft(
                     context, [tag["display_name"] for tag in image_tags if tag["status"] == "confirmed"],
+                    row["manual_capture_date"],
                 )
                 result.append(entry)
             return dict(event) | {
@@ -235,7 +267,8 @@ def create_app(settings: Settings) -> FastAPI:
             return {"items": [dict(row) for row in conn.execute("""
                 SELECT q.id,q.event_id,q.field FROM questions q JOIN events e ON e.id=q.event_id
                 WHERE q.status='open' AND EXISTS (SELECT 1 FROM photos p WHERE p.event_id=e.id)
-                ORDER BY (SELECT MIN(p.local_time) FROM photos p WHERE p.event_id=e.id) NULLS LAST,
+                ORDER BY (SELECT MIN(COALESCE(p.manual_capture_date,p.local_time))
+                          FROM photos p WHERE p.event_id=e.id) NULLS LAST,
                          q.event_id, q.field DESC LIMIT ?
             """, (limit,))]}
 
@@ -276,6 +309,31 @@ def create_app(settings: Settings) -> FastAPI:
             raise ReviewIssue("photo_not_found", 404)
         return row["event_id"]
 
+    @app.post("/api/v1/photos/{photo_id}/rescan", status_code=202)
+    def rescan_photo(photo_id: OpaqueID, _body: Empty):
+        with db.connect(write=True) as conn:
+            photo_event(conn, photo_id)
+            return {"id": enqueue(conn, target_photo_id=photo_id)}
+
+    @app.patch("/api/v1/photos/{photo_id}/capture-date")
+    def edit_capture_date(photo_id: OpaqueID, body: CaptureDateEdit):
+        with db.connect(write=True) as conn:
+            event_id = photo_event(conn, photo_id)
+            events.check_revision(conn, event_id, body.revision)
+            photo = conn.execute(
+                "SELECT local_time,manual_capture_date FROM photos WHERE id=?", (photo_id,),
+            ).fetchone()
+            if photo["local_time"] is not None and photo["manual_capture_date"] is None:
+                raise ReviewIssue("capture_date_known")
+            value = body.capture_date.isoformat() if body.capture_date is not None else None
+            revision = body.revision
+            if value != photo["manual_capture_date"]:
+                conn.execute("UPDATE photos SET manual_capture_date=? WHERE id=?", (value, photo_id))
+                conn.execute("DELETE FROM pair_approvals WHERE photo_id=?", (photo_id,))
+                conn.execute("UPDATE events SET revision=revision+1 WHERE id=?", (event_id,))
+                revision += 1
+            return {"id": event_id, "revision": revision}
+
     @app.patch("/api/v1/photos/{photo_id}/tags")
     def tag_photo(photo_id: OpaqueID, body: Tags):
         with db.connect(write=True) as conn:
@@ -283,27 +341,119 @@ def create_app(settings: Settings) -> FastAPI:
             events.check_revision(conn, event_id, body.revision)
             if len(people.confirmed_people(conn)) != 2:
                 raise ReviewIssue("names_not_confirmed", 422)
+            previous_names = captions.confirmed_names(conn, photo_id)
             conn.executemany("""
                 INSERT INTO person_tags(photo_id,slot,status) VALUES (?,?,?)
                 ON CONFLICT(photo_id,slot) DO UPDATE SET status=excluded.status
             """, [(photo_id, int(slot), status) for slot, status in body.slots.items()])
+            if previous_names != captions.confirmed_names(conn, photo_id):
+                conn.execute("DELETE FROM pair_approvals WHERE photo_id=?", (photo_id,))
             conn.execute("UPDATE events SET revision=revision+1 WHERE id=?", (event_id,))
             return {"id": event_id, "revision": body.revision + 1}
 
     @app.patch("/api/v1/photos/{photo_id}/caption")
     def edit_caption(photo_id: OpaqueID, body: CaptionEdit):
+        if body.use_as_example and body.text is None:
+            raise ReviewIssue("caption_example_text_required", 422)
         with db.connect(write=True) as conn:
             event_id = photo_event(conn, photo_id)
             events.check_revision(conn, event_id, body.revision)
+            old = conn.execute("SELECT edited_text FROM captions WHERE photo_id=?", (photo_id,)).fetchone()
+            if (old[0] if old else None) != body.text:
+                conn.execute("DELETE FROM pair_approvals WHERE photo_id=?", (photo_id,))
             if body.text is None:
                 conn.execute("DELETE FROM captions WHERE photo_id=?", (photo_id,))
             else:
                 conn.execute("""
-                    INSERT INTO captions(photo_id,edited_text) VALUES (?,?)
-                    ON CONFLICT(photo_id) DO UPDATE SET edited_text=excluded.edited_text
-                """, (photo_id, body.text))
+                    INSERT INTO captions(photo_id,edited_text,use_as_example) VALUES (?,?,?)
+                    ON CONFLICT(photo_id) DO UPDATE SET edited_text=excluded.edited_text,
+                        use_as_example=excluded.use_as_example
+                """, (photo_id, body.text, body.use_as_example))
             conn.execute("UPDATE events SET revision=revision+1 WHERE id=?", (event_id,))
             return {"id": event_id, "revision": body.revision + 1}
+
+    @app.post("/api/v1/photos/{photo_id}/caption-wording")
+    def caption_wording(photo_id: OpaqueID, body: CaptionWording):
+        with db.connect() as conn:
+            event_id = photo_event(conn, photo_id)
+            events.check_revision(conn, event_id, body.revision)
+            if conn.execute("SELECT 1 FROM jobs WHERE state IN ('queued','running')").fetchone():
+                raise ReviewIssue("model_busy")
+            names = captions.confirmed_names(conn, photo_id)
+            capture = conn.execute(
+                "SELECT manual_capture_date FROM photos WHERE id=?", (photo_id,),
+            ).fetchone()[0]
+            options = captions.wording_options(events.read_context(conn, event_id), names, capture)
+            if not options:
+                raise ReviewIssue("caption_context_required", 422)
+            examples = [row[0] for row in conn.execute("""
+                SELECT edited_text FROM captions WHERE use_as_example=1 AND photo_id<>?
+                  AND edited_text IS NOT NULL ORDER BY rowid DESC LIMIT 3
+            """, (photo_id,))]
+            if not examples:
+                raise ReviewIssue("caption_example_required", 422)
+        try:
+            with model_slot(settings.data_root):
+                if manifest is not None:
+                    choice = MockVision().choose_caption(options, examples)
+                else:
+                    vision = LocalVision(settings.vlm_base_url, settings.vlm_model)
+                    with vision.client:
+                        choice = vision.choose_caption(options, examples)
+        except VisionIssue as exc:
+            code = str(exc)
+            raise ReviewIssue(code, 409 if code == "model_busy" else 502) from exc
+        with db.connect() as conn:
+            if photo_event(conn, photo_id) != event_id:
+                raise ReviewIssue("stale_revision")
+            events.check_revision(conn, event_id, body.revision)
+        return {"text": options[choice], "examples_used": len(examples)}
+
+    @app.patch("/api/v1/photos/{photo_id}/pair-approval")
+    def approve_pair(photo_id: OpaqueID, body: PairApproval, request: Request):
+        with db.connect(write=True) as conn:
+            event_id = photo_event(conn, photo_id)
+            events.check_revision(conn, event_id, body.revision)
+            if body.approved:
+                photo = conn.execute("""
+                    SELECT p.manual_capture_date,c.edited_text FROM photos p
+                    LEFT JOIN captions c ON c.photo_id=p.id WHERE p.id=?
+                """, (photo_id,)).fetchone()
+                text = photo["edited_text"] or captions.draft(
+                    events.read_context(conn, event_id), captions.confirmed_names(conn, photo_id),
+                    photo["manual_capture_date"],
+                )
+                if not text:
+                    raise ReviewIssue("approval_caption_required", 422)
+                conn.execute("""
+                    INSERT INTO pair_approvals(photo_id,caption,approved_by,approval_token) VALUES (?,?,?,?)
+                    ON CONFLICT(photo_id) DO UPDATE SET caption=excluded.caption,
+                        approved_by=excluded.approved_by,approved_at=CURRENT_TIMESTAMP,
+                        approval_token=excluded.approval_token
+                """, (photo_id, text, request.state.actor, new_id()))
+            else:
+                conn.execute("DELETE FROM pair_approvals WHERE photo_id=?", (photo_id,))
+            conn.execute("UPDATE events SET revision=revision+1 WHERE id=?", (event_id,))
+            return {"id": event_id, "revision": body.revision + 1}
+
+    @app.post("/api/v1/exports/pairs", responses={200: {"content": {"application/zip": {}}}})
+    def export_pairs(body: PairExport):
+        with db.connect() as conn:
+            events.check_revision(conn, body.event_id, body.revision)
+            pairs = pair_exports.selected_pairs(conn, body.event_id, body.photo_ids)
+        return Response(
+            pair_exports.archive(pairs), media_type="application/zip",
+            headers={"Content-Disposition": 'attachment; filename="image-caption-pairs.zip"'},
+        )
+
+    @app.post("/api/v1/exports/pdf", responses={200: {"content": {"application/pdf": {}}}})
+    def export_pdf(body: PdfExport):
+        with db.connect() as conn:
+            pairs = pair_exports.selected_pdf_pairs(conn, body.photos)
+        return Response(
+            pdf_exports.document(pairs), media_type="application/pdf",
+            headers={"Content-Disposition": 'attachment; filename="photographic-evidence.pdf"'},
+        )
 
     @app.get("/api/v1/photos/{photo_id}/thumbnail", responses={200: {"content": {"image/jpeg": {}}}})
     def thumbnail(photo_id: OpaqueID):

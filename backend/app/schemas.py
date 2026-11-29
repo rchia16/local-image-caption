@@ -1,9 +1,12 @@
+import re
+from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+CaptionText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
 OpaqueID = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
 QuestionField = Literal["place", "activity"]
 ContextField = Literal["place", "activity", "city", "occasion", "attendees"]
@@ -58,4 +61,45 @@ class Tags(Input):
 
 class CaptionEdit(Input):
     revision: int = Field(ge=0)
-    text: Text | None
+    text: CaptionText | None
+    use_as_example: bool = False
+
+
+class CaptionWording(Input):
+    revision: int = Field(ge=0)
+
+
+class PairApproval(Input):
+    revision: int = Field(ge=0)
+    approved: bool
+
+
+class PairExport(Input):
+    event_id: OpaqueID
+    revision: int = Field(ge=0)
+    photo_ids: list[OpaqueID] = Field(min_length=1, max_length=50)
+
+
+class ApprovedPhoto(Input):
+    photo_id: OpaqueID
+    approval_token: OpaqueID
+
+
+class PdfExport(Input):
+    photos: list[ApprovedPhoto] = Field(min_length=1, max_length=50)
+
+
+class CaptionChoice(Input):
+    option: int = Field(ge=0, le=3)
+
+
+class CaptureDateEdit(Input):
+    revision: int = Field(ge=0)
+    capture_date: date | None
+
+    @field_validator("capture_date", mode="before")
+    @classmethod
+    def validate_date_format(cls, value):
+        if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value)):
+            raise ValueError("Use a calendar date in YYYY-MM-DD format")
+        return value

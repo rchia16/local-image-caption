@@ -136,6 +136,29 @@ async def check(root):
         assert len(status["recent_outputs"]) == 4
         timeline = (await client.get("/api/v1/events")).json()["items"]
         assert [item["count"] for item in timeline] == [2, 1, 1]
+        event_id = timeline[0]["id"]
+        detail = (await client.get("/api/v1/events/" + event_id)).json()
+        photo_id = detail["photos"][0]["id"]
+        saved = await client.patch(f"/api/v1/photos/{photo_id}/caption", headers=headers, json={
+            "revision": detail["revision"], "text": "A synthetic evidence caption.",
+        })
+        approved = await client.patch(f"/api/v1/photos/{photo_id}/pair-approval", headers=headers, json={
+            "revision": saved.json()["revision"], "approved": True,
+        })
+        download = await client.post("/api/v1/exports/pairs", headers=headers, json={
+            "event_id": event_id, "revision": approved.json()["revision"], "photo_ids": [photo_id],
+        })
+        assert download.status_code == 200 and download.content.startswith(b"PK"), download.text
+        refreshed = (await client.get("/api/v1/events/" + event_id)).json()
+        token = refreshed["photos"][0]["approval_token"]
+        pdf = await client.post("/api/v1/exports/pdf", headers=headers, json={
+            "photos": [{"photo_id": photo_id, "approval_token": token}],
+        })
+        assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF-"), pdf.text
+        queued = await client.post(f"/api/v1/photos/{photo_id}/rescan", headers=headers, json={})
+        assert queued.status_code == 202 and run_next(settings, db, manifest_for(settings), MockVision())
+        rescanned = (await client.get("/api/v1/jobs/" + queued.json()["id"])).json()
+        assert rescanned["target_photo_id"] == photo_id and rescanned["processed"] == 1 and not rescanned["errors"]
 
 
 with tempfile.TemporaryDirectory(prefix="evidence-image-test-") as tmp:

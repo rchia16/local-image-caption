@@ -44,6 +44,8 @@ export function codeLabel(code: string) {
     reference_scan_limit: 'Reference sample count reached the scan limit',
     unsupported_format: 'Unsupported file format',
     scan_limit: 'The scan reached the file limit',
+    source_changed_use_scan: 'The original changed. Use Scan photos to import the new version.',
+    source_unavailable: 'The original file could not be opened',
   }
   return labels[code] || code.replaceAll('_', ' ')
 }

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import type { Api } from './api'
-import type { ConfirmedPerson, ContextField, EventSummary, ID, Photo, Question, ReviewEvent, TagState } from './types'
+import type { ConfirmedPerson, ContextField, EventSummary, ID, PdfPhoto, Photo, Question, ReviewEvent, TagState } from './types'
 import { codeLabel, dateLabel, PhotoPreview } from './ui'
 
 type Props = {
@@ -10,11 +10,15 @@ type Props = {
   open: (id: ID) => Promise<void>
   refresh: () => Promise<void>
   next: () => Promise<void>
+  pdfSelection: ReadonlyMap<ID, PdfPhoto>; togglePdf: (photo: Photo) => void
+  scanActive: boolean; rescan: (id: ID) => void
 }
 
-export function Review({ api, event, events, people, disabled, perform, open, refresh, next }: Props) {
+export function Review({ api, event, events, people, disabled, perform, open, refresh, next,
+  pdfSelection, togglePdf, scanActive, rescan }: Props) {
   const [answers, setAnswers] = useState<Partial<Record<ContextField, string>>>({})
   const [selected, setSelected] = useState<ID[]>([])
+  const [pairSelection, setPairSelection] = useState<Map<ID, string>>(() => new Map())
   const [target, setTarget] = useState('')
   const [photoOffset, setPhotoOffset] = useState(0)
   const outstanding = event.questions.filter((q) => q.status === 'open')
@@ -23,6 +27,15 @@ export function Review({ api, event, events, people, disabled, perform, open, re
   const shown = event.photos.slice(editable, editable + 12)
   const answered = (field: ContextField) => event.context.find((item) => item.field === field)?.value || ''
   const others = events.filter((other) => other.id !== event.id)
+  const downloadIds = event.photos.filter((photo) =>
+    photo.approved_caption && pairSelection.get(photo.id) === photo.approved_caption).map((photo) => photo.id)
+  function togglePair(photo: Photo) {
+    if (!photo.approved_caption) return
+    const selection = new Map(pairSelection)
+    if (selection.get(photo.id) === photo.approved_caption) selection.delete(photo.id)
+    else selection.set(photo.id, photo.approved_caption)
+    setPairSelection(selection)
+  }
   const answer = (q: Question, action: 'skip' | 'reopen') => void perform(async () => {
     await api.request('/questions/' + q.id + '/answer', 'POST', { action, revision: event.revision })
     setAnswers((state) => ({ ...state, [q.field]: '' }))
@@ -58,7 +71,7 @@ export function Review({ api, event, events, people, disabled, perform, open, re
   return <section>
     <a className="back-link" href="#timeline">Back to timeline</a>
     <div className="section-title"><div>
-      <h1>{dateLabel(event.photos[0]?.local_time ?? null)}</h1>
+      <h1>{dateLabel(event.photos[0]?.manual_capture_date ?? event.photos[0]?.local_time ?? null)}</h1>
       <p>{event.photos.length} {event.photos.length === 1 ? 'photo' : 'photos'} · {event.manual ? 'Manually grouped' : 'Suggested event'}</p>
     </div></div>
     <div className="review-layout">
@@ -114,11 +127,26 @@ export function Review({ api, event, events, people, disabled, perform, open, re
       </div>
       <section className="evidence">
         <h2>Photos and evidence</h2>
+        {event.photos.some((photo) => photo.approved_caption) && <div className="card">
+          <div className="actions">
+            <button type="button" disabled={disabled || !downloadIds.length}
+              onClick={() => void perform(() => api.downloadPairs(event.id, event.revision, downloadIds))}>
+              Download selected pairs
+            </button>
+            <span className="small">{downloadIds.length} selected</span>
+          </div>
+          <p className="small">The ZIP contains JPEG previews and matching caption text files. Select up to 50 photos.</p>
+        </div>}
         <div className="photo-grid">
           {shown.map((photo, index) => <PhotoCard key={photo.id} photo={photo} api={api}
             index={editable + index + 1} selected={selected.includes(photo.id)}
             canMove={event.photos.length > 1 || others.length > 0} people={people} revision={event.revision}
             disabled={disabled} perform={perform} refresh={refresh}
+            pairSelected={downloadIds.includes(photo.id)} pairLimit={downloadIds.length >= 50}
+            togglePair={() => togglePair(photo)}
+            pdfSelected={Boolean(photo.approval_token && pdfSelection.get(photo.id)?.approval_token === photo.approval_token)}
+            pdfLimit={pdfSelection.size >= 50 && !pdfSelection.has(photo.id)} togglePdf={() => togglePdf(photo)}
+            scanActive={scanActive} rescan={() => rescan(photo.id)}
             toggle={() => setSelected((old) => old.includes(photo.id) ? old.filter((id) => id !== photo.id) : [...old, photo.id])} />)}
         </div>
         {pages && <div className="actions">
@@ -143,17 +171,46 @@ export function Review({ api, event, events, people, disabled, perform, open, re
   </section>
 }
 
-function PhotoCard({ api, photo, index, revision, people, selected, canMove, toggle, disabled, perform, refresh }: {
+function PhotoCard({ api, photo, index, revision, people, selected, canMove, toggle, disabled, perform, refresh,
+  pairSelected, pairLimit, togglePair, pdfSelected, pdfLimit, togglePdf, scanActive, rescan }: {
   api: Api; photo: Photo; index: number; revision: number; people: ConfirmedPerson[]
   selected: boolean; canMove: boolean; toggle: () => void; disabled: boolean
   perform: Props['perform']; refresh: Props['refresh']
+  pairSelected: boolean; pairLimit: boolean; togglePair: () => void
+  pdfSelected: boolean; pdfLimit: boolean; togglePdf: () => void; scanActive: boolean; rescan: () => void
 }) {
+  const [captionInput, setCaptionInput] = useState<string | null>(null)
+  const [wording, setWording] = useState<{ text: string; examples_used: number; revision: number } | null>(null)
   const observation = photo.observation
   const clues = [...(observation?.visible_signage || []), ...(observation?.visible_landmarks || [])]
   return <article className="card photo-card">
     <PhotoPreview api={api} id={photo.id} label={'Event photo ' + index} />
     <div className="photo-content">
       {canMove && <label className="check"><input type="checkbox" checked={selected} onChange={toggle} />Select photo {index} to move</label>}
+      {(!photo.local_time || photo.manual_capture_date) && <form className="form-grid"
+        key={photo.manual_capture_date ?? ''} onSubmit={(e) => {
+          e.preventDefault()
+          const data = new FormData(e.currentTarget)
+          void perform(async () => {
+            await api.request('/photos/' + photo.id + '/capture-date', 'PATCH', {
+              revision, capture_date: String(data.get('capture-date')),
+            })
+            await refresh()
+          })
+        }}>
+        <label>Capture date for photo {index}
+          <input type="date" name="capture-date" required defaultValue={photo.manual_capture_date ?? ''} />
+        </label>
+        <div className="actions">
+          <button disabled={disabled}>Save date</button>
+          {photo.manual_capture_date && <button type="button" className="secondary" disabled={disabled}
+            onClick={() => void perform(async () => {
+              await api.request('/photos/' + photo.id + '/capture-date', 'PATCH', { revision, capture_date: null })
+              await refresh()
+            })}>Clear date</button>}
+        </div>
+        {photo.manual_capture_date && <span className="small">Date confirmed by you</span>}
+      </form>}
       <details>
         <summary>Capture metadata and visual clues</summary>
         <dl className="metadata">
@@ -167,6 +224,8 @@ function PhotoCard({ api, photo, index, revision, people, selected, canMove, tog
           {photo.error_code && <><dt>Vision</dt><dd>{codeLabel(photo.error_code)}</dd></>}
         </dl>
       </details>
+      <button type="button" className="secondary" disabled={disabled || scanActive}
+        aria-label={'Re-scan photo ' + index} onClick={rescan}>Re-scan photo</button>
       {people.length === 2 && <details key={'tags-' + revision}>
         <summary>People in this photo</summary>
         <form className="form-grid" onSubmit={(e) => {
@@ -184,24 +243,72 @@ function PhotoCard({ api, photo, index, revision, people, selected, canMove, tog
           <button disabled={disabled}>Save photo tags</button>
         </form>
       </details>}
-      <p className="caption"><strong>Caption draft</strong><br />{photo.caption || photo.draft || 'Add confirmed context to create a draft.'}</p>
+      <p className="caption"><strong>{photo.approved_caption ? 'Approved caption' : 'Caption draft'}</strong><br />
+        {photo.approved_caption || photo.caption || photo.draft || 'Add confirmed context to create a draft.'}
+      </p>
+      {(photo.approved_caption || photo.caption || photo.draft) && <div className="actions">
+        <button type="button" className="secondary" disabled={disabled || (
+          !photo.approved_caption && captionInput !== null && captionInput !== (photo.caption || photo.draft || '')
+        )} onClick={() => void perform(async () => {
+          await api.request('/photos/' + photo.id + '/pair-approval', 'PATCH', {
+            revision, approved: !photo.approved_caption,
+          })
+          if (photo.approved_caption && pairSelected) togglePair()
+          await refresh()
+        })}>{photo.approved_caption ? 'Revoke approval' : 'Approve caption'}</button>
+        {photo.approved_caption && <label className="check">
+          <input type="checkbox" checked={pairSelected} disabled={disabled || (pairLimit && !pairSelected)}
+            onChange={togglePair} />Include photo {index} in ZIP
+        </label>}
+        {photo.approval_token && <label className="check">
+          <input type="checkbox" checked={pdfSelected} disabled={disabled || pdfLimit}
+            onChange={togglePdf} />Include photo {index} in PDF
+        </label>}
+      </div>}
       <details key={'caption-' + revision}>
         <summary>Edit caption draft</summary>
         <form className="form-grid" onSubmit={(e) => {
           e.preventDefault()
           const data = new FormData(e.currentTarget)
           const text = String(data.get('caption')).trim()
-          void perform(async () => { await api.request('/photos/' + photo.id + '/caption', 'PATCH', { revision, text }); await refresh() })
+          void perform(async () => {
+            await api.request('/photos/' + photo.id + '/caption', 'PATCH', {
+              revision, text, use_as_example: data.has('caption-example'),
+            })
+            setCaptionInput(null)
+            await refresh()
+          })
         }}>
           <label>Caption for photo {index}
-            <textarea name="caption" defaultValue={photo.caption || photo.draft || ''} maxLength={300} required />
+            <textarea name="caption" value={captionInput ?? (photo.caption || photo.draft || '')}
+              onChange={(e) => setCaptionInput(e.target.value)} maxLength={2000} required />
           </label>
+          <label className="check"><input name="caption-example" type="checkbox"
+            defaultChecked={photo.use_as_example} />Use this saved caption as a wording example</label>
           <div className="actions">
             <button disabled={disabled}>Save caption</button>
+            {photo.draft && <button type="button" className="secondary" disabled={disabled}
+              onClick={() => void perform(async () => {
+                const result = await api.request<{ text: string; examples_used: number }>(
+                  '/photos/' + photo.id + '/caption-wording', 'POST', { revision }, undefined, 30_000,
+                )
+                setWording({ ...result, revision })
+              })}>Suggest wording</button>}
             {photo.caption && <button type="button" className="secondary" disabled={disabled} onClick={() => void perform(async () => {
-              await api.request('/photos/' + photo.id + '/caption', 'PATCH', { revision, text: null }); await refresh()
+              await api.request('/photos/' + photo.id + '/caption', 'PATCH', { revision, text: null })
+              setCaptionInput(null)
+              await refresh()
             })}>Use generated draft</button>}
           </div>
+          {wording?.revision === revision && <div className="caption">
+            <strong>Suggested wording</strong>
+            <p>{wording.text}</p>
+            <p className="small">{wording.examples_used} reviewed {wording.examples_used === 1 ? 'example' : 'examples'} used</p>
+            <button type="button" className="secondary" disabled={disabled} onClick={() => {
+              setCaptionInput(wording.text)
+              setWording(null)
+            }}>Use suggested wording</button>
+          </div>}
         </form>
       </details>
     </div>

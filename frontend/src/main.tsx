@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Api, backendOrigin, message } from './api'
 import { Review } from './review'
-import type { EventSummary, Health, ID, Job, JobErrors, ReviewEvent, Setup, Timeline } from './types'
+import type { EventSummary, Health, ID, Job, JobErrors, PdfPhoto, Photo, ReviewEvent, Setup, Timeline } from './types'
 import { codeLabel, dateLabel, PhotoPreview } from './ui'
 import './style.css'
 
@@ -81,7 +81,9 @@ function Workspace({ connection: { api, health }, route }: { connection: Connect
   const [busy, setBusy] = useState(false)
   const [poll, setPoll] = useState(0)
   const [initialLoad, setInitialLoad] = useState(0)
+  const [pdfSelection, setPdfSelection] = useState<Map<ID, PdfPhoto>>(() => new Map())
   const activeJob = job && ['queued', 'running'].includes(job.state) ? job.id : null
+  const reviewId = route === 'review' ? active?.id : undefined
 
   useEffect(() => {
     const controller = new AbortController()
@@ -110,13 +112,17 @@ function Workspace({ connection: { api, health }, route }: { connection: Connect
           timer = setTimeout(check, 1400)
         } else {
           setTimeline(await api.request<Timeline>('/events', 'GET', undefined, controller.signal))
+          if (status.target_photo_id && reviewId) {
+            const detail = await api.request<ReviewEvent>('/events/' + reviewId, 'GET', undefined, controller.signal)
+            if (!controller.signal.aborted) setActive(detail)
+          }
         }
         if (!controller.signal.aborted) setJob(status)
       } catch (cause) { if (!controller.signal.aborted) setError(message(cause)) }
     }
     timer = setTimeout(check, 800)
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [api, activeJob, poll])
+  }, [api, activeJob, poll, reviewId])
 
   async function perform(action: () => Promise<void>) {
     setBusy(true)
@@ -133,6 +139,27 @@ function Workspace({ connection: { api, health }, route }: { connection: Connect
 
   async function refresh() {
     setTimeline(await api.request<Timeline>('/events'))
+  }
+
+  async function startScan(photoId?: ID) {
+    const path = photoId ? '/photos/' + photoId + '/rescan' : '/jobs/scan'
+    const queued = await api.request<{ id: ID }>(path, 'POST', {})
+    setJob({
+      ...queued, state: 'queued', total: photoId ? 1 : 0, processed: 0, errors: {}, error_code: null,
+      recent_outputs: [], target_photo_id: photoId ?? null,
+    })
+  }
+
+  function togglePdf(photo: Photo) {
+    if (!photo.approval_token || !photo.approved_caption) return
+    const selection = new Map(pdfSelection)
+    if (selection.get(photo.id)?.approval_token === photo.approval_token) selection.delete(photo.id)
+    else selection.set(photo.id, {
+      photo_id: photo.id, approval_token: photo.approval_token, caption: photo.approved_caption,
+      capture_date: photo.manual_capture_date ?? photo.local_time?.slice(0, 10) ?? null,
+      local_time: photo.manual_capture_date ? null : photo.local_time,
+    })
+    setPdfSelection(selection)
   }
 
   async function finishReview() {
@@ -154,20 +181,27 @@ function Workspace({ connection: { api, health }, route }: { connection: Connect
         else setInitialLoad((v) => v + 1)
       }}>Reload</button>
     </div>}
+    {pdfSelection.size > 0 && <PdfSelection photos={[...pdfSelection.values()]} disabled={busy}
+      remove={(id) => {
+        const selection = new Map(pdfSelection)
+        selection.delete(id)
+        setPdfSelection(selection)
+      }} download={(photos) => void perform(() => api.downloadPdf(photos))} />}
     {route === 'setup' && (setup ? <SetupPanel setup={setup} disabled={busy} submit={(names) => void perform(async () => {
       const result = await api.request<Pick<Setup, 'people'>>('/setup', 'PATCH', { names })
       setSetup({ ...setup, people: result.people })
     })} /> : <p role="status">Loading reference setup…</p>)}
+    {route === 'review' && active && job?.target_photo_id && active.photos.some((photo) => photo.id === job.target_photo_id) &&
+      <JobPanel key={job.id} api={api} job={job} />}
     {route === 'review' && active && <Review key={active.id} api={api} event={active} events={timeline?.items || []}
       people={setup?.people || []} disabled={busy} perform={perform} open={open} next={finishReview}
+      pdfSelection={pdfSelection} togglePdf={togglePdf} scanActive={Boolean(activeJob)}
+      rescan={(id) => void perform(() => startScan(id))}
       refresh={async () => { await open(active.id); await refresh() }} />}
     {(route === 'timeline' || (route === 'review' && !active)) && <>
       <section className="section-title">
-        <div><h1>Event timeline</h1><p>Review the place and activity for each event, then check the caption drafts.</p></div>
-        <button disabled={busy || Boolean(activeJob)} onClick={() => void perform(async () => {
-          const queued = await api.request<{ id: ID }>('/jobs/scan', 'POST', {})
-          setJob({ ...queued, state: 'queued', total: 0, processed: 0, errors: {}, error_code: null, recent_outputs: [] })
-        })}>Scan photos</button>
+        <div><h1>Event timeline</h1><p>Scanning checks the library and reuses current results for unchanged photos.</p></div>
+        <button disabled={busy || Boolean(activeJob)} onClick={() => void perform(() => startScan())}>Scan photos</button>
       </section>
       {job && <JobPanel key={job.id} api={api} job={job} />}
       {timeline ? <TimelineList api={api} events={timeline.items} disabled={busy}
@@ -179,6 +213,29 @@ function Workspace({ connection: { api, health }, route }: { connection: Connect
         })}>Load more events</button>}
     </>}
   </>
+}
+
+function PdfSelection({ photos, disabled, remove, download }: {
+  photos: PdfPhoto[]; disabled: boolean; remove: (id: ID) => void; download: (photos: PdfPhoto[]) => void
+}) {
+  function compare(a: string | null, b: string | null) {
+    if (a === b) return 0
+    if (a === null) return 1
+    if (b === null) return -1
+    return a < b ? -1 : 1
+  }
+  const ordered = [...photos].sort((a, b) =>
+    compare(a.capture_date, b.capture_date) || compare(a.local_time, b.local_time) || compare(a.photo_id, b.photo_id))
+  return <details className="card pdf-selection">
+    <summary>PDF selection ({photos.length})</summary>
+    <p className="small">One photo per A4 page, with undated photos at the end.</p>
+    <ol>{ordered.map((photo) => <li key={photo.photo_id}>
+      <strong>{dateLabel(photo.capture_date)}</strong>
+      <p>{photo.caption}</p>
+      <button className="secondary" disabled={disabled} onClick={() => remove(photo.photo_id)}>Remove from PDF</button>
+    </li>)}</ol>
+    <button disabled={disabled} onClick={() => download(ordered)}>Download PDF</button>
+  </details>
 }
 
 function JobPanel({ api, job }: { api: Api; job: Job }) {
@@ -196,7 +253,9 @@ function JobPanel({ api, job }: { api: Api; job: Job }) {
   }
   return <section className="card job-panel" aria-label="Import progress">
     <div className="job" role="status">
-      <strong>{({ queued: 'Scan queued', running: 'Processing photos', complete: 'Scan complete', failed: 'Scan stopped' })[job.state]}</strong>
+      <strong>{(job.target_photo_id
+        ? { queued: 'Photo re-scan queued', running: 'Re-scanning photo', complete: 'Photo re-scan finished', failed: 'Photo re-scan stopped' }
+        : { queued: 'Scan queued', running: 'Processing photos', complete: 'Scan complete', failed: 'Scan stopped' })[job.state]}</strong>
       {(job.total > 0 || job.state === 'complete') && <span>{job.processed} of {job.total} files processed</span>}
       {job.error_code && <span>{codeLabel(job.error_code)}</span>}
       {Object.entries(job.errors).map(([code, count]) => <span key={code}>{codeLabel(code)} ({count})</span>)}
@@ -211,7 +270,7 @@ function JobPanel({ api, job }: { api: Api; job: Job }) {
           return <li key={item.photo_id} className="scan-output">
             <PhotoPreview api={api} id={item.photo_id} label="Processed photo" />
             <div>
-              <strong>{dateLabel(item.local_time)}</strong>
+              <strong>{dateLabel(item.manual_capture_date ?? item.local_time)}</strong>
               {observation?.scene && <p>{observation.scene}</p>}
               {observation?.visible_activity && <p>{observation.visible_activity}</p>}
               {clues.length > 0 && <p className="small">Visible clues · {clues.join(' · ')}</p>}

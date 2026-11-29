@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 from app.db import new_id
-from app.services.events import group_pending
+from app.services.events import ReviewIssue, group_pending
 from app.services.metadata import (
     EXTENSIONS,
     MAX_BYTES,
@@ -13,7 +13,7 @@ from app.services.metadata import (
     extract,
     open_source,
 )
-from app.services.vision import VisionIssue
+from app.services.vision import VisionIssue, model_slot
 
 SCAN_LIMIT = 50_000
 
@@ -26,12 +26,17 @@ def _db_path(relative):
         return os.fsencode(relative)
 
 
-def enqueue(conn):
-    row = conn.execute("SELECT id FROM jobs WHERE state IN ('queued','running')").fetchone()
+def enqueue(conn, target_photo_id=None):
+    row = conn.execute("""
+        SELECT id,target_photo_id FROM jobs WHERE state IN ('queued','running')
+    """).fetchone()
     if row:
+        if row["target_photo_id"] != target_photo_id:
+            raise ReviewIssue("scan_busy")
         return row["id"]
     job_id = new_id()
-    conn.execute("INSERT INTO jobs(id,state) VALUES (?,'queued')", (job_id,))
+    conn.execute("INSERT INTO jobs(id,state,total,target_photo_id) VALUES (?,'queued',?,?)",
+                 (job_id, int(target_photo_id is not None), target_photo_id))
     return job_id
 
 
@@ -96,11 +101,86 @@ def _index(settings, db, relative, manifest):
                       orientation=excluded.orientation,thumbnail=excluded.thumbnail,
                       metadata_version=excluded.metadata_version
                 """, metadata | {"id": photo_id, "sha256": digest, "size": size})
+                if row:
+                    conn.execute("DELETE FROM pair_approvals WHERE photo_id=?", (photo_id,))
             conn.execute("""
                 INSERT INTO photo_sources(relative_path, photo_id) VALUES (?, ?)
                 ON CONFLICT(relative_path) DO UPDATE SET photo_id=excluded.photo_id
             """, (_db_path(relative), photo_id))
     return photo_id
+
+
+def _observe(settings, vision, thumbnail):
+    with model_slot(settings.data_root, wait=True):
+        return vision.observe(thumbnail).model_dump_json()
+
+
+def _read_rescan_source(settings, sources, expected_hash, manifest):
+    failure = "source_unavailable"
+    for source in sources:
+        relative = os.fsdecode(source)
+        try:
+            with open_source(settings.photos_root, relative) as (file, info):
+                digest, size = _digest(file)
+                if digest != expected_hash or (
+                    manifest is not None and digest != manifest.get(f"photos/{relative}")
+                ):
+                    failure = "source_changed_use_scan"
+                    continue
+                file.seek(0)
+                metadata = extract(file)
+                if size != info.st_size or os.fstat(file.fileno()).st_mtime_ns != info.st_mtime_ns:
+                    failure = "source_changed_use_scan"
+                    continue
+                return source, metadata
+        except FileIssue as exc:
+            failure = str(exc)
+        except OSError:
+            continue
+    raise FileIssue(failure)
+
+
+def _rescan_photo(settings, db, manifest, vision, job_id, photo_id):
+    with db.connect() as conn:
+        if conn.execute("SELECT 1 FROM job_items WHERE job_id=?", (job_id,)).fetchone():
+            return
+        photo = conn.execute("""
+            SELECT id,sha256,local_time,utc_time,offset_minutes,latitude,longitude,orientation,
+                   thumbnail,metadata_version FROM photos WHERE id=?
+        """, (photo_id,)).fetchone()
+        sources = [row[0] for row in conn.execute("""
+            SELECT relative_path FROM photo_sources WHERE photo_id=? ORDER BY relative_path
+        """, (photo_id,))]
+    source, metadata = _read_rescan_source(settings, sources, photo["sha256"], manifest)
+    code = None
+    try:
+        vision.ready()
+        payload = _observe(settings, vision, metadata["thumbnail"])
+    except VisionIssue as exc:
+        code = str(exc)
+    with db.connect(write=True) as conn:
+        changed = any(photo[key] != value for key, value in metadata.items())
+        if changed:
+            conn.execute("""
+                UPDATE photos SET local_time=:local_time,utc_time=:utc_time,
+                    offset_minutes=:offset_minutes,latitude=:latitude,longitude=:longitude,
+                    orientation=:orientation,thumbnail=:thumbnail,metadata_version=:metadata_version
+                WHERE id=:id
+            """, metadata | {"id": photo_id})
+            conn.execute("DELETE FROM pair_approvals WHERE photo_id=?", (photo_id,))
+        if not code:
+            conn.execute("""
+                INSERT INTO observations(photo_id,version,status,payload,error_code) VALUES (?,?,'ok',?,NULL)
+                ON CONFLICT(photo_id) DO UPDATE SET version=excluded.version,status='ok',
+                    payload=excluded.payload,error_code=NULL
+            """, (photo_id, f"{vision.version}:preview-{METADATA_VERSION}", payload))
+        if changed or not code:
+            conn.execute("""
+                UPDATE events SET revision=revision+1 WHERE id=(SELECT event_id FROM photos WHERE id=?)
+            """, (photo_id,))
+        conn.execute("""
+            INSERT INTO job_items(job_id,relative_path,status,error_code,photo_id) VALUES (?,?,?,?,?)
+        """, (job_id, source, "error" if code else "ok", code, photo_id))
 
 
 def _process(settings, db, manifest, vision, job_id):
@@ -154,7 +234,7 @@ def _process(settings, db, manifest, vision, job_id):
                                 readiness_error = str(exc)
                         if readiness_error:
                             raise VisionIssue(readiness_error)
-                        payload = vision.observe(thumbnail).model_dump_json()
+                        payload = _observe(settings, vision, thumbnail)
                     except VisionIssue as exc:
                         code = str(exc)
                     with db.connect(write=True) as conn:
@@ -187,14 +267,17 @@ def _process(settings, db, manifest, vision, job_id):
 def run_next(settings, db, manifest, vision):
     with db.connect(write=True) as conn:
         row = conn.execute("""
-            SELECT id FROM jobs WHERE state IN ('queued','running') ORDER BY created_at,id LIMIT 1
+            SELECT id,target_photo_id FROM jobs WHERE state IN ('queued','running') ORDER BY created_at,id LIMIT 1
         """).fetchone()
         if not row:
             return False
         job_id = row["id"]
         conn.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
     try:
-        _process(settings, db, manifest, vision, job_id)
+        if row["target_photo_id"]:
+            _rescan_photo(settings, db, manifest, vision, job_id, row["target_photo_id"])
+        else:
+            _process(settings, db, manifest, vision, job_id)
     except (FileIssue, OSError) as exc:
         state, code = "failed", str(exc) if isinstance(exc, FileIssue) else "scan_unavailable"
     else:

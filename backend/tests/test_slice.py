@@ -2,11 +2,13 @@ import hashlib
 import io
 import json
 from pathlib import Path
+from zipfile import ZipFile
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
+from pypdf import PdfReader
 
 import app.db as database_module
 from app import preflight
@@ -274,6 +276,276 @@ def test_scan_outputs_migration_preserves_existing_job(settings, tmp_path, monke
     response = client(settings).get(f"/api/v1/jobs/{job_id}").json()
     assert response["processed"] == 1 and response["state"] == "complete"
     assert response["recent_outputs"] == []
+
+
+def test_manual_capture_date_updates_timeline_and_draft_without_changing_exif(settings):
+    api = client(settings)
+    scan(api, settings)
+    known, _, undated = timeline(api)
+    missing = event(api, undated["id"])["photos"][0]
+    path = f"/api/v1/photos/{missing['id']}/capture-date"
+    body = {"revision": undated["revision"], "capture_date": "2025-02-01"}
+    assert api.patch(path, headers=WRITE, json=body | {"capture_date": "2025-02-29"}).status_code == 422
+    assert api.patch(path, headers=WRITE, json=body | {"capture_date": 1738368000}).status_code == 422
+    assert api.patch(path, json=body).status_code == 403
+    assert api.patch(path, headers=WRITE, json=body).status_code == 200
+    assert api.patch(path, headers=WRITE, json=body).status_code == 409
+    response = timeline(api)[0]
+    assert (response["id"], response["date"]) == (undated["id"], "2025-02-01")
+    assert api.get("/api/v1/questions").json()["items"][0]["event_id"] == undated["id"]
+    current = event(api, undated["id"])
+    photo = current["photos"][0]
+    assert photo["manual_capture_date"] == "2025-02-01"
+    assert photo["local_time"] is photo["utc_time"] is photo["offset_minutes"] is None
+    assert photo["draft"] == "1 February 2025"
+    known_photo = event(api, known["id"])["photos"][0]
+    rejected = api.patch(f"/api/v1/photos/{known_photo['id']}/capture-date", headers=WRITE, json=body | {
+        "revision": known["revision"],
+    })
+    assert rejected.status_code == 409 and rejected.json()["code"] == "capture_date_known"
+    assert api.patch(f"/api/v1/photos/{photo['id']}/caption", headers=WRITE, json={
+        "revision": current["revision"], "text": "My saved caption",
+    }).status_code == 200
+    reopened = client(settings)
+    scan(reopened, settings)
+    current = event(reopened, undated["id"])
+    assert current["photos"][0]["caption"] == "My saved caption"
+    assert current["photos"][0]["manual_capture_date"] == "2025-02-01"
+    assert reopened.patch(path, headers=WRITE, json={
+        "revision": current["revision"], "capture_date": None,
+    }).status_code == 200
+    assert timeline(reopened)[-1]["id"] == undated["id"]
+    assert event(reopened, undated["id"])["photos"][0]["draft"] is None
+
+
+def test_caption_wording_uses_selected_examples_without_adding_their_facts(settings, monkeypatch):
+    api = client(settings)
+    scan(api, settings)
+    first, later, _ = timeline(api)
+    detail = event(api, first["id"])
+    example, target = detail["photos"]
+    assert api.patch(f"/api/v1/events/{first['id']}/context", headers=WRITE, json={
+        "revision": detail["revision"], "values": {"activity": "Lunch together", "place": "Example Cafe"},
+    }).status_code == 200
+    path = f"/api/v1/photos/{target['id']}/caption-wording"
+    rev = event(api, first["id"])["revision"]
+    result = api.post(path, headers=WRITE, json={"revision": rev})
+    assert result.status_code == 422 and result.json()["code"] == "caption_example_required"
+    chosen_example = "Reviewed example at Fictional Pier"
+    assert api.patch(f"/api/v1/photos/{example['id']}/caption", headers=WRITE, json={
+        "revision": rev, "text": chosen_example, "use_as_example": True,
+    }).status_code == 200
+    extra = event(api, later["id"])
+    assert api.patch(f"/api/v1/photos/{extra['photos'][0]['id']}/caption", headers=WRITE, json={
+        "revision": extra["revision"], "text": "An unselected edit",
+    }).status_code == 200
+    detail = event(api, first["id"])
+    assert detail["photos"][0]["use_as_example"] is True
+
+    def choose(_self, options, examples):
+        assert examples == [chosen_example]
+        assert all("Fictional Pier" not in option for option in options)
+        return options.index("Lunch together at Example Cafe.")
+
+    monkeypatch.setattr(MockVision, "choose_caption", choose)
+    result = api.post(path, headers=WRITE, json={"revision": detail["revision"]})
+    assert result.status_code == 200, result.text
+    assert result.json() == {"text": "Lunch together at Example Cafe.", "examples_used": 1}
+    assert event(api, first["id"])["photos"][1]["caption"] is None
+    api.post("/api/v1/jobs/scan", headers=WRITE, json={})
+    assert api.post(path, headers=WRITE, json={"revision": detail["revision"]}).json()["code"] == "model_busy"
+
+
+def test_local_caption_model_accepts_only_an_option_index():
+    supplied = []
+
+    def respond(request):
+        messages = json.loads(request.content)["messages"]
+        supplied.append(json.loads(messages[1]["content"]))
+        response = '{"option": 1}' if len(supplied) == 1 else '{"text": "An invented caption"}'
+        return httpx.Response(200, json={"choices": [{"message": {"content": response}}]})
+
+    vision = LocalVision("http://127.0.0.1:8001/v1", "fixture", httpx.MockTransport(respond))
+    assert vision.choose_caption(["Option A", "Option B"], ["Reviewed sample"]) == 1
+    assert supplied[0] == {
+        "reviewed_examples": ["Reviewed sample"], "options": {"0": "Option A", "1": "Option B"},
+    }
+    with pytest.raises(VisionIssue, match="invalid_model_response"):
+        vision.choose_caption(["Option A", "Option B"], ["Reviewed sample"])
+
+
+def test_zip_download_requires_explicit_selection_and_current_approval(settings):
+    api = client(settings)
+    scan(api, settings)
+    first = timeline(api)[0]
+    event_id = first["id"]
+    detail = event(api, event_id)
+    first_photo, second_photo = detail["photos"]
+    export = "/api/v1/exports/pairs"
+    photo_ids = [first_photo["id"], second_photo["id"]]
+
+    def save(photo_id, text):
+        revision = event(api, event_id)["revision"]
+        return api.patch(f"/api/v1/photos/{photo_id}/caption", headers=WRITE, json={
+            "revision": revision, "text": text,
+        })
+
+    def approve(photo_id, approved=True):
+        revision = event(api, event_id)["revision"]
+        return api.patch(f"/api/v1/photos/{photo_id}/pair-approval", headers=WRITE, json={
+            "revision": revision, "approved": approved,
+        })
+
+    def selection(ids):
+        return {"event_id": event_id, "revision": event(api, event_id)["revision"], "photo_ids": ids}
+
+    assert approve(photo_ids[0]).status_code == 422
+    assert save(photo_ids[0], "A reviewed caption.").status_code == 200
+    assert api.post(export, headers=WRITE, json=selection(photo_ids[:1])).status_code == 409
+    assert approve(photo_ids[0]).status_code == 200
+    assert save(photo_ids[1], "A different caption.").status_code == 200
+    assert api.post(export, headers=WRITE, json=selection(photo_ids)).status_code == 409
+    assert approve(photo_ids[1]).status_code == 200
+    assert api.post(export, headers=WRITE, json=selection([])).status_code == 422
+    assert api.post(export, json=selection(photo_ids)).status_code == 403
+    assert api.post(export, headers=WRITE, json=selection(photo_ids) | {"revision": 0}).status_code == 409
+
+    resumed = client(settings)
+    download = resumed.post(export, headers=WRITE, json=selection(photo_ids[:1]))
+    assert download.status_code == 200 and download.headers["content-type"] == "application/zip"
+    assert download.headers["cache-control"] == "no-store"
+    with ZipFile(io.BytesIO(download.content)) as archive:
+        assert archive.namelist() == ["photo-001.jpg", "photo-001.txt"]
+        assert archive.read("photo-001.txt") == b"A reviewed caption.\n"
+        with Image.open(io.BytesIO(archive.read("photo-001.jpg"))) as preview:
+            assert preview.format == "JPEG" and not preview.getexif()
+    both = resumed.post(export, headers=WRITE, json=selection(photo_ids[::-1]))
+    with ZipFile(io.BytesIO(both.content)) as archive:
+        assert archive.read("photo-001.txt") == b"A reviewed caption.\n"
+        assert archive.read("photo-002.txt") == b"A different caption.\n"
+
+    assert save(photo_ids[1], "Updated second caption.").status_code == 200
+    current = event(api, event_id)
+    assert current["photos"][0]["approved_caption"] == "A reviewed caption."
+    assert current["photos"][1]["approved_caption"] is None
+    assert answer(api, current, "place", "confirm", "Example hall").status_code == 200
+    assert resumed.post(export, headers=WRITE, json=selection(photo_ids[:1])).status_code == 409
+    assert approve(photo_ids[0]).status_code == 200
+    assert approve(photo_ids[0], approved=False).status_code == 200
+    assert resumed.post(export, headers=WRITE, json=selection(photo_ids[:1])).status_code == 409
+
+
+def test_pdf_uses_current_approvals_and_sorts_dates_across_events(settings):
+    api = client(settings)
+    scan(api, settings)
+    events_in_order = timeline(api)
+    selected = []
+    for summary, caption in zip(events_in_order, ("Café <reviewed> & approved.", "Later event.", "Manual-date event."), strict=True):
+        current = event(api, summary["id"])
+        photo_id = current["photos"][0]["id"]
+        base = f"/api/v1/photos/{photo_id}"
+        revision = current["revision"]
+        if summary["date"] is None:
+            result = api.patch(base + "/capture-date", headers=WRITE, json={
+                "revision": revision, "capture_date": "2025-02-01",
+            })
+            assert result.status_code == 200, result.text
+            revision = result.json()["revision"]
+        saved = api.patch(base + "/caption", headers=WRITE, json={"revision": revision, "text": caption})
+        approved = api.patch(base + "/pair-approval", headers=WRITE, json={
+            "revision": saved.json()["revision"], "approved": True,
+        })
+        assert approved.status_code == 200
+        photo = event(api, summary["id"])["photos"][0]
+        selected.append({"photo_id": photo_id, "approval_token": photo["approval_token"]})
+
+    route = "/api/v1/exports/pdf"
+    response = api.post(route, headers=WRITE, json={"photos": [selected[1], selected[0], selected[2]]})
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/pdf"
+    assert response.headers["cache-control"] == "no-store"
+    pages = PdfReader(io.BytesIO(response.content)).pages
+    assert len(pages) == 3
+    for page, text in zip(pages, ["Manual-date event.", "Café <reviewed> & approved.", "Later event."], strict=True):
+        assert text in page.extract_text()
+        assert len(page.images) == 1
+
+    manual_photo = selected[-1]["photo_id"]
+    last_event = events_in_order[-1]["id"]
+    cleared = api.patch(f"/api/v1/photos/{manual_photo}/capture-date", headers=WRITE, json={
+        "revision": event(api, last_event)["revision"], "capture_date": None,
+    })
+    assert cleared.status_code == 200
+    assert api.post(route, headers=WRITE, json={"photos": selected}).status_code == 409
+    assert api.patch(f"/api/v1/photos/{manual_photo}/pair-approval", headers=WRITE, json={
+        "revision": cleared.json()["revision"], "approved": True,
+    }).status_code == 200
+    selected[-1]["approval_token"] = event(api, last_event)["photos"][0]["approval_token"]
+    response = api.post(route, headers=WRITE, json={"photos": selected})
+    pages = PdfReader(io.BytesIO(response.content)).pages
+    assert "Capture date unknown" in pages[-1].extract_text()
+    assert api.post(route, json={"photos": selected}).status_code == 403
+
+
+def test_single_photo_rescan_forces_one_observation_and_preserves_manual_work(settings):
+    api = client(settings)
+    scan(api, settings)
+    first = timeline(api)[0]
+    detail = event(api, first["id"])
+    photo_id, other_id = (photo["id"] for photo in detail["photos"])
+    base = f"/api/v1/photos/{photo_id}"
+    saved = api.patch(base + "/caption", headers=WRITE, json={
+        "revision": detail["revision"], "text": "Manually reviewed",
+    })
+    approved = api.patch(base + "/pair-approval", headers=WRITE, json={
+        "revision": saved.json()["revision"], "approved": True,
+    })
+    assert approved.status_code == 200
+    approved_token = event(api, first["id"])["photos"][0]["approval_token"]
+
+    class CountingVision(MockVision):
+        calls = 0
+
+        def observe(self, jpeg):
+            self.calls += 1
+            return super().observe(jpeg).model_copy(update={"scene": "Re-scanned synthetic scene"})
+
+    vision = CountingVision()
+    scan(api, settings, vision)
+    assert vision.calls == 0
+    queued = api.post(base + "/rescan", headers=WRITE, json={})
+    assert queued.status_code == 202
+    assert api.post(base + "/rescan", headers=WRITE, json={}).json() == queued.json()
+    assert api.post("/api/v1/jobs/scan", headers=WRITE, json={}).json()["code"] == "scan_busy"
+    job_path = f"/api/v1/jobs/{queued.json()['id']}"
+    assert api.get(job_path).json()["target_photo_id"] == photo_id
+    worker_pass(settings, vision)
+    assert vision.calls == 1
+    result = api.get(job_path).json()
+    assert result["total"] == result["processed"] == 1 and not result["errors"]
+    updated, untouched = event(api, first["id"])["photos"]
+    assert updated["observation"]["scene"] == "Re-scanned synthetic scene"
+    assert updated["caption"] == updated["approved_caption"] == "Manually reviewed"
+    assert updated["approval_token"] == approved_token
+    assert untouched["id"] == other_id and untouched["observation"]["scene"] == "Illustrated indoor setting"
+
+    class UnavailableVision(MockVision):
+        def observe(self, jpeg):
+            raise VisionIssue("model_timeout")
+
+    retry = api.post(base + "/rescan", headers=WRITE, json={}).json()["id"]
+    worker_pass(settings, UnavailableVision())
+    assert api.get(f"/api/v1/jobs/{retry}").json()["errors"] == {"model_timeout": 1}
+    assert event(api, first["id"])["photos"][0]["observation"]["scene"] == "Re-scanned synthetic scene"
+
+    source = settings.photos_root / "scene-1.jpg"
+    source.write_bytes(b"different synthetic file")
+    invalid = api.post(base + "/rescan", headers=WRITE, json={}).json()["id"]
+    worker_pass(settings, vision)
+    status = api.get(f"/api/v1/jobs/{invalid}").json()
+    assert status["state"] == "failed" and status["error_code"] == "source_changed_use_scan"
+    assert source.read_bytes() == b"different synthetic file"
+    assert vision.calls == 1
 
 
 def test_local_vision_validates_and_retries():
